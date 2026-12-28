@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { assertWithinWorkspace } from "./guards.js";
@@ -20,29 +22,103 @@ export interface ApplyPatchResult {
   nextStep: string;
 }
 
+const MAX_PATCH_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
+const PROTECTED_SEGMENTS = new Set([".git", ".gateguard-backups"]);
+
+function hasProtectedSegment(relativePath: string): boolean {
+  if (!relativePath) return false;
+  return relativePath
+    .split(/[\\/]+/)
+    .some((segment) => PROTECTED_SEGMENTS.has(segment.toLowerCase()));
+}
+
+function resolveRealPathOrParent(targetPath: string): string | null {
+  const suffix: string[] = [];
+  let current = targetPath;
+
+  while (true) {
+    try {
+      const real = fsSync.realpathSync(current);
+      return suffix.length > 0 ? path.join(real, ...suffix.reverse()) : real;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "ENOENT") {
+        return null;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return null;
+      }
+      suffix.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function assertNotProtectedRepoPath(resolvedRoot: string, absTarget: string): void {
+  const lexicalRel = path.relative(resolvedRoot, absTarget);
+  if (hasProtectedSegment(lexicalRel)) {
+    throw new Error(
+      `Akses ditolak: modifikasi file di direktori internal "${lexicalRel}" tidak diizinkan.`
+    );
+  }
+
+  try {
+    const realRoot = fsSync.realpathSync(resolvedRoot);
+    const realTarget = resolveRealPathOrParent(absTarget);
+    if (realTarget) {
+      const realRel = path.relative(realRoot, realTarget);
+      if (hasProtectedSegment(realRel)) {
+        throw new Error(
+          `Akses ditolak: target mengarah ke direktori internal terproteksi "${realRel}".`
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("Akses ditolak:")) {
+      throw err;
+    }
+  }
+}
+
 function buildUnifiedDiff(
   relFile: string,
-  contentNorm: string,
-  matchIndex: number,
-  origNorm: string,
-  patchNorm: string
+  oldContentNorm: string,
+  newContentNorm: string
 ): string {
-  const beforeText = contentNorm.slice(0, matchIndex);
-  const startLine = beforeText.split("\n").length;
+  const oldLines = oldContentNorm.split("\n");
+  const newLines = newContentNorm.split("\n");
 
-  const allOldLines = contentNorm.split("\n");
-  const origLines = origNorm.split("\n");
-  const patchLines = patchNorm.split("\n");
+  const minLen = Math.min(oldLines.length, newLines.length);
+  let prefixLen = 0;
+  while (prefixLen < minLen && oldLines[prefixLen] === newLines[prefixLen]) {
+    prefixLen += 1;
+  }
+
+  let suffixLen = 0;
+  while (
+    suffixLen < minLen - prefixLen &&
+    oldLines[oldLines.length - 1 - suffixLen] === newLines[newLines.length - 1 - suffixLen]
+  ) {
+    suffixLen += 1;
+  }
 
   const contextCount = 2;
-  const ctxStartIdx = Math.max(0, startLine - 1 - contextCount);
-  const beforeCtx = allOldLines.slice(ctxStartIdx, startLine - 1);
+  const ctxStartIdx = Math.max(0, prefixLen - contextCount);
+  const beforeCtx = oldLines.slice(ctxStartIdx, prefixLen);
 
-  const afterStartIdx = startLine - 1 + origLines.length;
-  const afterCtx = allOldLines.slice(afterStartIdx, afterStartIdx + contextCount);
+  const oldChangeEnd = oldLines.length - suffixLen;
+  const newChangeEnd = newLines.length - suffixLen;
 
-  const oldCount = beforeCtx.length + origLines.length + afterCtx.length;
-  const newCount = beforeCtx.length + patchLines.length + afterCtx.length;
+  const changedOld = oldLines.slice(prefixLen, oldChangeEnd);
+  const changedNew = newLines.slice(prefixLen, newChangeEnd);
+  const afterCtx = oldLines.slice(
+    oldChangeEnd,
+    Math.min(oldLines.length, oldChangeEnd + contextCount)
+  );
+
+  const oldCount = beforeCtx.length + changedOld.length + afterCtx.length;
+  const newCount = beforeCtx.length + changedNew.length + afterCtx.length;
   const hunkStart = ctxStartIdx + 1;
 
   const diffLines: string[] = [
@@ -50,8 +126,8 @@ function buildUnifiedDiff(
     `+++ b/${relFile}`,
     `@@ -${hunkStart},${oldCount} +${hunkStart},${newCount} @@`,
     ...beforeCtx.map((l) => ` ${l}`),
-    ...origLines.map((l) => `-${l}`),
-    ...patchLines.map((l) => `+${l}`),
+    ...changedOld.map((l) => `-${l}`),
+    ...changedNew.map((l) => `+${l}`),
     ...afterCtx.map((l) => ` ${l}`),
   ];
 
@@ -67,7 +143,7 @@ function findAllOccurrences(haystack: string, needle: string): number[] {
     const found = haystack.indexOf(needle, pos);
     if (found === -1) break;
     indices.push(found);
-    pos = found + Math.max(1, needle.length);
+    pos = found + 1;
   }
   return indices;
 }
@@ -77,12 +153,46 @@ export async function applySecurityPatch(
 ): Promise<ApplyPatchResult> {
   const resolvedRoot = path.resolve(input.projectPath);
   const absTarget = assertWithinWorkspace(resolvedRoot, input.filePath);
+  assertNotProtectedRepoPath(resolvedRoot, absTarget);
+
   const relFile = path.relative(resolvedRoot, absTarget).replace(/\\/g, "/");
   const dryRun = input.dryRun ?? true;
 
   let rawContent: string;
   try {
-    rawContent = await fs.readFile(absTarget, "utf8");
+    const stat = await fs.stat(absTarget);
+    if (!stat.isFile()) {
+      return {
+        status: "rejected",
+        filePath: relFile,
+        unifiedDiff: "",
+        backupCreated: false,
+        reason: `Target "${relFile}" bukan file reguler.`,
+        nextStep: "Pilih file teks reguler di dalam workspace.",
+      };
+    }
+    if (stat.size > MAX_PATCH_FILE_BYTES) {
+      return {
+        status: "rejected",
+        filePath: relFile,
+        unifiedDiff: "",
+        backupCreated: false,
+        reason: `Ukuran file "${relFile}" melebihi batas aman 5 MB.`,
+        nextStep: "Lakukan perbaikan manual untuk file berukuran besar.",
+      };
+    }
+    const buffer = await fs.readFile(absTarget);
+    if (buffer.includes(0)) {
+      return {
+        status: "rejected",
+        filePath: relFile,
+        unifiedDiff: "",
+        backupCreated: false,
+        reason: `File "${relFile}" terdeteksi sebagai file biner dan tidak dapat dipatch.`,
+        nextStep: "Pilih file kode sumber berbasis teks UTF-8.",
+      };
+    }
+    rawContent = buffer.toString("utf8");
   } catch {
     return {
       status: "rejected",
@@ -146,7 +256,11 @@ export async function applySecurityPatch(
   }
 
   const matchIndex = matches[0];
-  const unifiedDiff = buildUnifiedDiff(relFile, contentNorm, matchIndex, origNorm, patchNorm);
+  const updatedNorm =
+    contentNorm.slice(0, matchIndex) +
+    patchNorm +
+    contentNorm.slice(matchIndex + origNorm.length);
+  const unifiedDiff = buildUnifiedDiff(relFile, contentNorm, updatedNorm);
 
   if (dryRun) {
     return {
@@ -160,18 +274,14 @@ export async function applySecurityPatch(
   }
 
   const safeBackupName = relFile.replace(/[^A-Za-z0-9._-]/g, "_");
-  const backupRel = `.gateguard-backups/${Date.now()}-${safeBackupName}.bak`;
+  const uniqueSuffix = crypto.randomBytes(4).toString("hex");
+  const backupRel = `.gateguard-backups/${Date.now()}-${uniqueSuffix}-${safeBackupName}.bak`;
   const backupAbs = assertWithinWorkspace(resolvedRoot, backupRel);
 
   await fs.mkdir(path.dirname(backupAbs), { recursive: true });
   await fs.writeFile(backupAbs, rawContent, "utf8");
 
-  const updatedNorm =
-    contentNorm.slice(0, matchIndex) +
-    patchNorm +
-    contentNorm.slice(matchIndex + origNorm.length);
   const finalContent = eol === "\r\n" ? updatedNorm.replace(/\n/g, "\r\n") : updatedNorm;
-
   await fs.writeFile(absTarget, finalContent, "utf8");
 
   return {

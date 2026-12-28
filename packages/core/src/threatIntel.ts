@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import type { FetchLike } from "./urlAuditor.js";
 
 export type ThreatSourceStatus =
@@ -48,25 +49,79 @@ export interface ThreatIntelOptions {
 
 const SHA256_REGEX = /^[a-f0-9]{64}$/i;
 const DEFAULT_TIMEOUT_MS = 5000;
-const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 jam sesuai PRD
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 500;
 
-const hashCache = new Map<string, { expiresAt: number; result: Omit<FileHashCheckResult, "checksumMatch" | "cached"> }>();
-const urlRepCache = new Map<string, { expiresAt: number; result: Omit<UrlReputationResult, "cached"> }>();
+const hashCache = new Map<
+  string,
+  { expiresAt: number; result: Omit<FileHashCheckResult, "checksumMatch" | "cached"> }
+>();
+const urlRepCache = new Map<
+  string,
+  { expiresAt: number; result: Omit<UrlReputationResult, "cached"> }
+>();
 
 const HASH_DISCLAIMER =
   "Tidak ditemukan di database ancaman publik yang diperiksa bukan jaminan 100% bebas dari malware baru (zero-day).";
 const URL_DISCLAIMER =
   "Reputasi URL didasarkan pada daftar ancaman publik saat ini dan bukan jaminan mutlak keamanan situs.";
 
+function setBoundedMap<T>(
+  map: Map<string, { expiresAt: number; result: T }>,
+  key: string,
+  result: T
+): void {
+  const now = Date.now();
+  if (map.size >= MAX_CACHE_ENTRIES) {
+    for (const [k, v] of map.entries()) {
+      if (v.expiresAt <= now) {
+        map.delete(k);
+      }
+    }
+    while (map.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
+  map.set(key, { expiresAt: now + CACHE_TTL_MS, result: structuredClone(result) });
+}
+
+function getBoundedMap<T>(
+  map: Map<string, { expiresAt: number; result: T }>,
+  key: string
+): T | null {
+  const hit = map.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    map.delete(key);
+    return null;
+  }
+  return structuredClone(hit.result);
+}
+
+async function cancelResponseBody(res: Response): Promise<void> {
+  try {
+    await res.body?.cancel();
+  } catch {
+    // Abaikan untuk mock response atau stream yang sudah ditutup
+  }
+}
+
 export function normalizeSha256(rawHash: string): string {
   const cleaned = rawHash.trim().toLowerCase();
   if (!SHA256_REGEX.test(cleaned)) {
-    throw new Error(`Format SHA-256 tidak valid: harus 64 karakter heksadesimal.`);
+    throw new Error("Format SHA-256 tidak valid: harus 64 karakter heksadesimal.");
   }
   return cleaned;
 }
 
 export async function hashFileSha256(filePath: string): Promise<string> {
+  const stat = await fsp.stat(filePath);
+  if (!stat.isFile()) {
+    throw new Error(`Path "${filePath}" bukan file reguler yang dapat di-hash.`);
+  }
+
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash("sha256");
     const stream = fs.createReadStream(filePath);
@@ -74,6 +129,27 @@ export async function hashFileSha256(filePath: string): Promise<string> {
     stream.on("end", () => resolve(hash.digest("hex")));
     stream.on("error", (err) => reject(err));
   });
+}
+
+function sanitizePublicUrlForLookup(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`URL tidak valid: "${rawUrl}"`);
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Protokol tidak diizinkan untuk cek reputasi: "${parsed.protocol}".`);
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error("URL dengan kredensial (username/password) tidak diizinkan dikirim ke layanan reputasi.");
+  }
+
+  // Hapus fragment (#...) agar token sisi klien tidak ikut terkirim ke API eksternal
+  parsed.hash = "";
+  return parsed.toString();
 }
 
 async function fetchWithTimeout(
@@ -115,12 +191,15 @@ async function queryMalwareBazaar(
     );
 
     if (res.status === 429) {
+      await cancelResponseBody(res);
       return { source: "malwarebazaar", status: "rate_limited", detail: "Kuota permintaan MalwareBazaar tercapai." };
     }
     if (res.status === 401 || res.status === 403) {
+      await cancelResponseBody(res);
       return { source: "malwarebazaar", status: "skipped_no_key", detail: "Membutuhkan ABUSECH_AUTH_KEY." };
     }
     if (!res.ok) {
+      await cancelResponseBody(res);
       return { source: "malwarebazaar", status: "error", detail: `HTTP ${res.status}` };
     }
 
@@ -139,11 +218,19 @@ async function queryMalwareBazaar(
       };
     }
 
+    if (data.query_status === "hash_not_found" || data.query_status === "no_results") {
+      return {
+        source: "malwarebazaar",
+        status: "not_found",
+        detections: 0,
+        detail: "Hash tidak tercatat di MalwareBazaar.",
+      };
+    }
+
     return {
       source: "malwarebazaar",
-      status: "not_found",
-      detections: 0,
-      detail: "Hash tidak tercatat di MalwareBazaar.",
+      status: "error",
+      detail: `Status respons MalwareBazaar tidak terduga: ${data.query_status ?? "unknown"}`,
     };
   } catch (err) {
     return {
@@ -180,12 +267,15 @@ async function queryVirusTotalFile(
     );
 
     if (res.status === 404) {
+      await cancelResponseBody(res);
       return { source: "virustotal", status: "not_found", detections: 0, detail: "Hash belum tercatat di VirusTotal." };
     }
     if (res.status === 429) {
+      await cancelResponseBody(res);
       return { source: "virustotal", status: "rate_limited", detail: "Batas kuota free-tier VirusTotal tercapai (fallback aktif)." };
     }
     if (!res.ok) {
+      await cancelResponseBody(res);
       return { source: "virustotal", status: "error", detail: `HTTP ${res.status}` };
     }
 
@@ -204,8 +294,17 @@ async function queryVirusTotalFile(
 
     const stats = data.data?.attributes?.last_analysis_stats;
     const malicious = (stats?.malicious ?? 0) + (stats?.suspicious ?? 0);
-    const total =
-      malicious + (stats?.undetected ?? 0) + (stats?.harmless ?? 0);
+    const total = malicious + (stats?.undetected ?? 0) + (stats?.harmless ?? 0);
+
+    if (total === 0) {
+      return {
+        source: "virustotal",
+        status: "not_found",
+        detections: 0,
+        totalEngines: 0,
+        detail: "Belum ada hasil analisis engine di VirusTotal.",
+      };
+    }
 
     return {
       source: "virustotal",
@@ -247,12 +346,15 @@ async function queryUrlhaus(
     );
 
     if (res.status === 429) {
+      await cancelResponseBody(res);
       return { source: "urlhaus", status: "rate_limited", detail: "Kuota URLhaus tercapai." };
     }
     if (res.status === 401 || res.status === 403) {
+      await cancelResponseBody(res);
       return { source: "urlhaus", status: "skipped_no_key", detail: "Membutuhkan ABUSECH_AUTH_KEY." };
     }
     if (!res.ok) {
+      await cancelResponseBody(res);
       return { source: "urlhaus", status: "error", detail: `HTTP ${res.status}` };
     }
 
@@ -272,11 +374,19 @@ async function queryUrlhaus(
       };
     }
 
+    if (data.query_status === "no_results") {
+      return {
+        source: "urlhaus",
+        status: "not_found",
+        detections: 0,
+        detail: "URL tidak tercatat di URLhaus.",
+      };
+    }
+
     return {
       source: "urlhaus",
-      status: "not_found",
-      detections: 0,
-      detail: "URL tidak tercatat di URLhaus.",
+      status: "error",
+      detail: `Status respons URLhaus tidak terduga: ${data.query_status ?? "unknown"}`,
     };
   } catch (err) {
     return {
@@ -314,12 +424,15 @@ async function queryVirusTotalUrl(
     );
 
     if (res.status === 404) {
+      await cancelResponseBody(res);
       return { source: "virustotal", status: "not_found", detections: 0, detail: "URL belum tercatat di VirusTotal." };
     }
     if (res.status === 429) {
+      await cancelResponseBody(res);
       return { source: "virustotal", status: "rate_limited", detail: "Batas kuota free-tier VirusTotal tercapai (fallback aktif)." };
     }
     if (!res.ok) {
+      await cancelResponseBody(res);
       return { source: "virustotal", status: "error", detail: `HTTP ${res.status}` };
     }
 
@@ -339,6 +452,16 @@ async function queryVirusTotalUrl(
     const stats = data.data?.attributes?.last_analysis_stats;
     const malicious = (stats?.malicious ?? 0) + (stats?.suspicious ?? 0);
     const total = malicious + (stats?.undetected ?? 0) + (stats?.harmless ?? 0);
+
+    if (total === 0) {
+      return {
+        source: "virustotal",
+        status: "not_found",
+        detections: 0,
+        totalEngines: 0,
+        detail: "Belum ada hasil analisis engine di VirusTotal.",
+      };
+    }
 
     return {
       source: "virustotal",
@@ -379,9 +502,9 @@ export async function checkFileHash(
     : null;
 
   if (!options.bypassCache) {
-    const cached = hashCache.get(sha256);
-    if (cached && cached.expiresAt > Date.now()) {
-      return { ...cached.result, checksumMatch, cached: true };
+    const cached = getBoundedMap(hashCache, sha256);
+    if (cached) {
+      return { ...cached, checksumMatch, cached: true };
     }
   }
 
@@ -416,7 +539,7 @@ export async function checkFileHash(
   };
 
   if (!options.bypassCache && hasSuccessfulCheck) {
-    hashCache.set(sha256, { expiresAt: Date.now() + CACHE_TTL_MS, result: baseResult });
+    setBoundedMap(hashCache, sha256, baseResult);
   }
 
   return { ...baseResult, checksumMatch, cached: false };
@@ -426,12 +549,12 @@ export async function checkUrlReputation(
   url: string,
   options: ThreatIntelOptions = {}
 ): Promise<UrlReputationResult> {
-  const normalizedUrl = new URL(url.trim()).toString();
+  const normalizedUrl = sanitizePublicUrlForLookup(url);
 
   if (!options.bypassCache) {
-    const cached = urlRepCache.get(normalizedUrl);
-    if (cached && cached.expiresAt > Date.now()) {
-      return { ...cached.result, cached: true };
+    const cached = getBoundedMap(urlRepCache, normalizedUrl);
+    if (cached) {
+      return { ...cached, cached: true };
     }
   }
 
@@ -466,7 +589,7 @@ export async function checkUrlReputation(
   };
 
   if (!options.bypassCache && hasSuccessfulCheck) {
-    urlRepCache.set(normalizedUrl, { expiresAt: Date.now() + CACHE_TTL_MS, result: baseResult });
+    setBoundedMap(urlRepCache, normalizedUrl, baseResult);
   }
 
   return { ...baseResult, cached: false };

@@ -7,6 +7,7 @@ export interface SecretScanOptions {
   includeIgnored?: boolean;
   targetFiles?: string[];
   maxFileSizeBytes?: number;
+  maxFiles?: number;
 }
 
 export interface SecretScanResult {
@@ -18,6 +19,7 @@ export interface SecretScanResult {
 export interface CodeScanOptions {
   targetFiles?: string[];
   maxFileSizeBytes?: number;
+  maxFiles?: number;
 }
 
 export interface CodeScanResult {
@@ -72,6 +74,8 @@ const SCANNABLE_EXTENSIONS = new Set([
 ]);
 
 const DEFAULT_MAX_FILE_SIZE = 1024 * 1024; // 1 MB
+const DEFAULT_MAX_FILES = 5000;
+const MAX_LINE_LENGTH_FOR_REGEX = 2000;
 
 interface SecretRule {
   ruleId: string;
@@ -79,6 +83,7 @@ interface SecretRule {
   severity: Severity;
   regex: RegExp;
   extractGroup?: number;
+  envOnly?: boolean;
   remediation: string;
 }
 
@@ -119,7 +124,7 @@ const SECRET_RULES: SecretRule[] = [
     ruleId: "SECRET_PRIVATE_KEY",
     secretType: "Private Key Material",
     severity: "critical",
-    regex: /(-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)/g,
+    regex: /(-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PGP) )?PRIVATE KEY(?: BLOCK)?-----)/g,
     extractGroup: 1,
     remediation: "Jangan pernah menyimpan private key di repositori kode. Simpan di secret vault dan buat ulang pasangan key baru.",
   },
@@ -127,7 +132,7 @@ const SECRET_RULES: SecretRule[] = [
     ruleId: "SECRET_DATABASE_URL_CREDENTIALS",
     secretType: "Database Connection String with Password",
     severity: "critical",
-    regex: /\b((?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s"']+:[^@\s"']+@[^\s"']+)/gi,
+    regex: /\b((?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s"']{1,128}:[^@\s"']{1,128}@[^\s"']{1,256})/gi,
     extractGroup: 1,
     remediation: "Pindahkan connection string database ke variabel lingkungan (DATABASE_URL) dan rotasi password database.",
   },
@@ -135,9 +140,18 @@ const SECRET_RULES: SecretRule[] = [
     ruleId: "SECRET_GENERIC_HARDCODED",
     secretType: "Hardcoded Credential / API Secret",
     severity: "high",
-    regex: /\b(?:api[_-]?key|api[_-]?secret|jwt[_-]?secret|client[_-]?secret|secret[_-]?key|access[_-]?token|db[_-]?password|password)\b\s*[:=]\s*["']([^"'\s]{10,})["']/gi,
+    regex: /\b(?:api[_-]?key|api[_-]?secret|jwt[_-]?secret|client[_-]?secret|secret[_-]?key|access[_-]?token|db[_-]?password|password)\b\s*[:=]\s*["']([^"'\s]{10,256})["']/gi,
     extractGroup: 1,
     remediation: "Ganti nilai hardcoded dengan pembacaan environment variable (misalnya process.env.SECRET_NAME) dan tambahkan .env ke .gitignore.",
+  },
+  {
+    ruleId: "SECRET_GENERIC_HARDCODED",
+    secretType: "Hardcoded Credential in .env File",
+    severity: "high",
+    regex: /^\s*(?:export\s+)?[A-Z0-9_]*(?:API_KEY|API_SECRET|JWT_SECRET|CLIENT_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_KEY|DB_PASSWORD|PASSWORD)\s*=\s*([^\s#"']{10,256})/gi,
+    extractGroup: 1,
+    envOnly: true,
+    remediation: "Pastikan file .env tidak di-commit ke Git (tambahkan ke .gitignore) dan rotasi kredensial jika sudah terekspos.",
   },
 ];
 
@@ -158,7 +172,7 @@ const SAST_RULES: SastRule[] = [
     title: "Potensi SQL Injection melalui interpolasi/penggabungan string",
     severity: "critical",
     cweId: "CWE-89",
-    regex: /(?:`[^`]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{[^}]+\}[^`]*`|["'][^"']*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^"']*["']\s*\+\s*[A-Za-z_$][\w$.]*)/i,
+    regex: /(?:`[^`]{0,300}\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^`]{0,300}\$\{[^}]{1,120}\}[^`]{0,300}`|["'][^"']{0,300}\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^"']{0,300}["']\s*\+\s*[A-Za-z_$][\w$.]*)/i,
     description: "Query SQL dibangun langsung menggunakan interpolasi template literal atau operator + yang rentan dimanipulasi input pengguna.",
     remediation: "Gunakan parameterized query / prepared statements (placeholder ?, $1, atau ORM query builder).",
     codeExtensionsOnly: true,
@@ -178,7 +192,7 @@ const SAST_RULES: SastRule[] = [
     title: "Potensi XSS melalui injeksi HTML langsung",
     severity: "high",
     cweId: "CWE-79",
-    regex: /\b(?:dangerouslySetInnerHTML|\.innerHTML\s*=|document\.write\s*\()/,
+    regex: /(?:\bdangerouslySetInnerHTML\b|\.innerHTML\s*=|\bdocument\.write\s*\()/,
     description: "Menyisipkan HTML mentah langsung ke DOM dapat mengeksekusi skrip berbahaya jika kontennya tidak disanitasi ketat.",
     remediation: "Gunakan textContent / rendering deklaratif biasa, atau sanitasi HTML dengan library tepercaya (seperti DOMPurify) sebelum render.",
     codeExtensionsOnly: true,
@@ -233,6 +247,11 @@ const CODE_ONLY_EXTENSIONS = new Set([
   ".html",
 ]);
 
+function isDotEnvFile(filePath: string): boolean {
+  const base = path.basename(filePath).toLowerCase();
+  return base === ".env" || base.startsWith(".env.");
+}
+
 function isTestOrMockPath(relativePath: string): boolean {
   const normalized = relativePath.replace(/\\/g, "/").toLowerCase();
   return (
@@ -273,13 +292,15 @@ function shouldScanFile(filePath: string): boolean {
 async function collectFiles(
   projectRoot: string,
   includeIgnored: boolean,
-  targetFiles?: string[]
+  targetFiles: string[] | undefined,
+  maxFiles: number
 ): Promise<string[]> {
   const resolvedRoot = path.resolve(projectRoot);
 
   if (targetFiles && targetFiles.length > 0) {
     const validated: string[] = [];
     for (const target of targetFiles) {
+      if (validated.length >= maxFiles) break;
       const absPath = assertWithinWorkspace(resolvedRoot, target);
       try {
         const stat = await fs.stat(absPath);
@@ -296,8 +317,20 @@ async function collectFiles(
   const collected: string[] = [];
 
   async function walk(currentDir: string): Promise<void> {
-    const entries = await fs.readdir(currentDir, { withFileTypes: true });
+    if (collected.length >= maxFiles) return;
+
+    let entries;
+    try {
+      entries = await fs.readdir(currentDir, { withFileTypes: true });
+    } catch {
+      // Lewati direktori yang tidak bisa diakses (EACCES/EPERM) agar scan tetap selesai
+      return;
+    }
+
     for (const entry of entries) {
+      if (collected.length >= maxFiles) return;
+      if (entry.isSymbolicLink()) continue;
+
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
         if (!includeIgnored && DEFAULT_IGNORED_DIRS.has(entry.name)) {
@@ -318,20 +351,46 @@ async function collectFiles(
 }
 
 async function readTextFileSafe(filePath: string, maxBytes: number): Promise<string | null> {
-  const stat = await fs.stat(filePath);
-  if (stat.size > maxBytes) return null;
+  try {
+    const stat = await fs.stat(filePath);
+    if (!stat.isFile() || stat.size > maxBytes) return null;
 
-  const buf = await fs.readFile(filePath);
-  // Lewati file biner yang mengandung null-byte
-  if (buf.includes(0)) return null;
+    const buf = await fs.readFile(filePath);
+    if (buf.includes(0)) return null;
 
-  return buf.toString("utf8");
+    return buf.toString("utf8");
+  } catch {
+    return null;
+  }
 }
 
-function sanitizeSnippetForEvidence(line: string, rawSecret: string): string {
-  const masked = maskSecret(rawSecret);
-  const replaced = line.trim().split(rawSecret).join(masked);
-  return replaced.length > 160 ? `${replaced.slice(0, 157)}...` : replaced;
+function maskAllSecretsInLine(line: string, isEnvFile: boolean, extraRaw?: string): string {
+  const secrets = new Set<string>();
+  if (extraRaw) {
+    secrets.add(extraRaw);
+  }
+
+  if (line.length <= MAX_LINE_LENGTH_FOR_REGEX) {
+    for (const rule of SECRET_RULES) {
+      if (rule.envOnly && !isEnvFile) continue;
+      rule.regex.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = rule.regex.exec(line)) !== null) {
+        const raw = rule.extractGroup ? match[rule.extractGroup] : match[0];
+        if (raw && !isLikelyPlaceholder(raw)) {
+          secrets.add(raw);
+        }
+      }
+    }
+  }
+
+  let sanitized = line.trim();
+  const sorted = Array.from(secrets).sort((a, b) => b.length - a.length);
+  for (const raw of sorted) {
+    sanitized = sanitized.split(raw).join(maskSecret(raw));
+  }
+
+  return sanitized.length > 160 ? `${sanitized.slice(0, 157)}...` : sanitized;
 }
 
 export async function scanRepoSecrets(
@@ -340,7 +399,8 @@ export async function scanRepoSecrets(
 ): Promise<SecretScanResult> {
   const resolvedRoot = path.resolve(projectPath);
   const maxBytes = options.maxFileSizeBytes ?? DEFAULT_MAX_FILE_SIZE;
-  const files = await collectFiles(resolvedRoot, options.includeIgnored ?? false, options.targetFiles);
+  const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
+  const files = await collectFiles(resolvedRoot, options.includeIgnored ?? false, options.targetFiles, maxFiles);
 
   const findings: Finding[] = [];
   let scannedFilesCount = 0;
@@ -352,14 +412,20 @@ export async function scanRepoSecrets(
 
     const relFile = path.relative(resolvedRoot, absFile).replace(/\\/g, "/");
     const inTestFile = isTestOrMockPath(relFile);
+    const isEnv = isDotEnvFile(absFile);
     const lines = content.split(/\r?\n/);
 
     for (let idx = 0; idx < lines.length; idx += 1) {
       const line = lines[idx];
+      if (!line || line.length > MAX_LINE_LENGTH_FOR_REGEX) continue;
+
       const lineNum = idx + 1;
       const matchedSecretsOnLine = new Set<string>();
+      const ruleOccurrenceCount = new Map<string, number>();
 
       for (const rule of SECRET_RULES) {
+        if (rule.envOnly && !isEnv) continue;
+
         rule.regex.lastIndex = 0;
         let match: RegExpExecArray | null;
         while ((match = rule.regex.exec(line)) !== null) {
@@ -372,11 +438,18 @@ export async function scanRepoSecrets(
           }
           matchedSecretsOnLine.add(rawSecret);
 
+          const occ = (ruleOccurrenceCount.get(rule.ruleId) ?? 0) + 1;
+          ruleOccurrenceCount.set(rule.ruleId, occ);
+          const findingId =
+            occ === 1
+              ? `${rule.ruleId}:${relFile}:${lineNum}`
+              : `${rule.ruleId}:${relFile}:${lineNum}:${occ}`;
+
           const effectiveSeverity: Severity = inTestFile ? "low" : rule.severity;
-          const maskedEvidence = sanitizeSnippetForEvidence(line, rawSecret);
+          const maskedEvidence = maskAllSecretsInLine(line, isEnv, rawSecret);
 
           findings.push({
-            id: `${rule.ruleId}:${relFile}:${lineNum}`,
+            id: findingId,
             ruleId: rule.ruleId,
             category: "secret",
             severity: effectiveSeverity,
@@ -412,7 +485,8 @@ export async function scanCodeVulnerabilities(
 ): Promise<CodeScanResult> {
   const resolvedRoot = path.resolve(projectPath);
   const maxBytes = options.maxFileSizeBytes ?? DEFAULT_MAX_FILE_SIZE;
-  const files = await collectFiles(resolvedRoot, false, options.targetFiles);
+  const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
+  const files = await collectFiles(resolvedRoot, false, options.targetFiles, maxFiles);
 
   const findings: Finding[] = [];
   let scannedFilesCount = 0;
@@ -431,6 +505,8 @@ export async function scanCodeVulnerabilities(
 
     for (let idx = 0; idx < lines.length; idx += 1) {
       const line = lines[idx];
+      if (!line || line.length > MAX_LINE_LENGTH_FOR_REGEX) continue;
+
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("#") || trimmed.startsWith("*")) {
         continue;
@@ -440,7 +516,7 @@ export async function scanCodeVulnerabilities(
       for (const rule of SAST_RULES) {
         if (rule.regex.test(line)) {
           const effectiveSeverity: Severity = inTestFile ? "low" : rule.severity;
-          const snippet = trimmed.length > 160 ? `${trimmed.slice(0, 157)}...` : trimmed;
+          const snippet = maskAllSecretsInLine(line, false);
 
           findings.push({
             id: `${rule.ruleId}:${relFile}:${lineNum}`,

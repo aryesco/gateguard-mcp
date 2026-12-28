@@ -8,6 +8,14 @@ export const SEVERITY_PENALTIES: Record<Severity, number> = {
   info: 0,
 };
 
+export const SEVERITY_RANK: Record<Severity, number> = {
+  info: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+  critical: 4,
+};
+
 export interface ScoreResult {
   score: number;
   grade: Grade;
@@ -23,13 +31,19 @@ export function scoreToGrade(score: number): Grade {
   return "F";
 }
 
-export function calculateSecurityScore(findings: Finding[]): ScoreResult {
+export function deduplicateFindingsHighestSeverity(findings: Finding[]): Finding[] {
   const uniqueMap = new Map<string, Finding>();
   for (const finding of findings) {
-    if (!uniqueMap.has(finding.id)) {
+    const existing = uniqueMap.get(finding.id);
+    if (!existing || SEVERITY_RANK[finding.severity] > SEVERITY_RANK[existing.severity]) {
       uniqueMap.set(finding.id, finding);
     }
   }
+  return Array.from(uniqueMap.values());
+}
+
+export function calculateSecurityScore(findings: Finding[]): ScoreResult {
+  const uniqueFindings = deduplicateFindingsHighestSeverity(findings);
 
   const summary: SeveritySummary = {
     critical: 0,
@@ -40,7 +54,7 @@ export function calculateSecurityScore(findings: Finding[]): ScoreResult {
   };
 
   let penalty = 0;
-  for (const finding of uniqueMap.values()) {
+  for (const finding of uniqueFindings) {
     summary[finding.severity] += 1;
     penalty += SEVERITY_PENALTIES[finding.severity];
   }
@@ -50,7 +64,7 @@ export function calculateSecurityScore(findings: Finding[]): ScoreResult {
     score,
     grade: scoreToGrade(score),
     summary,
-    uniqueFindingsCount: uniqueMap.size,
+    uniqueFindingsCount: uniqueFindings.length,
   };
 }
 

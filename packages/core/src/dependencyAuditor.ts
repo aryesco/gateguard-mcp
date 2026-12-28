@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { assertWithinWorkspace } from "./guards.js";
 import type { Finding, Severity } from "./schema.js";
 import type { FetchLike } from "./urlAuditor.js";
 
@@ -50,6 +51,7 @@ interface OsvVulnMinimal {
   severity?: Array<{ type?: string; score?: string }>;
   affected?: Array<{
     package?: { name?: string; ecosystem?: string };
+    ecosystem_specific?: { severity?: string };
     ranges?: Array<{
       type?: string;
       events?: Array<{ introduced?: string; fixed?: string }>;
@@ -63,15 +65,53 @@ interface OsvBatchResponse {
   }>;
 }
 
+interface LockV1Dependency {
+  version?: string;
+  dependencies?: Record<string, LockV1Dependency>;
+}
+
 const DEFAULT_TIMEOUT_MS = 8000;
 const BATCH_CHUNK_SIZE = 100;
+const MAX_DETAIL_CONCURRENCY = 6;
+const MAX_MANIFEST_BYTES = 20 * 1024 * 1024; // 20 MB
 
-async function fileExists(filePath: string): Promise<boolean> {
+const SEVERITY_RANK: Record<Severity, number> = {
+  info: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+  critical: 4,
+};
+
+async function readManifestSafe(
+  projectRoot: string,
+  relativeName: string,
+  warnings: string[]
+): Promise<string | null> {
+  let absPath: string;
   try {
-    const stat = await fs.stat(filePath);
-    return stat.isFile();
-  } catch {
-    return false;
+    absPath = assertWithinWorkspace(projectRoot, relativeName);
+  } catch (err) {
+    warnings.push(
+      `File manifes "${relativeName}" dilewati karena alasan keamanan: ${err instanceof Error ? err.message : "di luar workspace"}`
+    );
+    return null;
+  }
+
+  try {
+    const stat = await fs.stat(absPath);
+    if (!stat.isFile()) return null;
+    if (stat.size > MAX_MANIFEST_BYTES) {
+      warnings.push(`File manifes "${relativeName}" dilewati karena melebihi batas ukuran 20 MB.`);
+      return null;
+    }
+    return await fs.readFile(absPath, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ENOENT") {
+      warnings.push(`Gagal membaca file manifes "${relativeName}".`);
+    }
+    return null;
   }
 }
 
@@ -94,27 +134,73 @@ function cleanVersionRange(raw: string): string | null {
   return match ? match[0] : null;
 }
 
+function parseNpmAliasSpec(fallbackName: string, rawVersion: string): { name: string; version: string } | null {
+  if (rawVersion.startsWith("npm:")) {
+    const spec = rawVersion.slice(4);
+    const atIdx = spec.lastIndexOf("@");
+    if (atIdx > 0) {
+      const realName = spec.slice(0, atIdx);
+      const realVer = cleanVersionRange(spec.slice(atIdx + 1));
+      if (realName && realVer) {
+        return { name: realName, version: realVer };
+      }
+    }
+    return null;
+  }
+  const cleaned = cleanVersionRange(rawVersion);
+  if (!cleaned) return null;
+  return { name: fallbackName, version: cleaned };
+}
+
+function collectLockV1Deps(
+  deps: Record<string, LockV1Dependency>,
+  pkgMap: Map<string, ParsedPackage>,
+  depth = 0
+): void {
+  if (depth > 20) return;
+  for (const [depName, meta] of Object.entries(deps)) {
+    if (!meta || typeof meta !== "object") continue;
+    if (typeof meta.version === "string") {
+      const parsed = parseNpmAliasSpec(depName, meta.version);
+      if (parsed) {
+        const key = `npm:${parsed.name}@${parsed.version}`;
+        pkgMap.set(key, {
+          name: parsed.name,
+          version: parsed.version,
+          ecosystem: "npm",
+          manifestFile: "package-lock.json",
+        });
+      }
+    }
+    if (meta.dependencies && typeof meta.dependencies === "object") {
+      collectLockV1Deps(meta.dependencies, pkgMap, depth + 1);
+    }
+  }
+}
+
 async function parseNpmManifests(
-  projectRoot: string
+  projectRoot: string,
+  warnings: string[]
 ): Promise<{ manifests: string[]; packages: ParsedPackage[] }> {
   const manifests: string[] = [];
   const pkgMap = new Map<string, ParsedPackage>();
 
-  const lockPath = path.join(projectRoot, "package-lock.json");
-  if (await fileExists(lockPath)) {
+  const lockContent = await readManifestSafe(projectRoot, "package-lock.json", warnings);
+  if (lockContent !== null) {
     manifests.push("package-lock.json");
     try {
-      const raw = JSON.parse(await fs.readFile(lockPath, "utf8")) as {
-        packages?: Record<string, { version?: string }>;
-        dependencies?: Record<string, { version?: string }>;
+      const raw = JSON.parse(lockContent) as {
+        packages?: Record<string, { name?: string; version?: string; link?: boolean }>;
+        dependencies?: Record<string, LockV1Dependency>;
       };
 
       if (raw.packages && typeof raw.packages === "object") {
         for (const [pkgKey, meta] of Object.entries(raw.packages)) {
-          if (!pkgKey || !meta?.version) continue;
+          if (!pkgKey || !meta?.version || meta.link) continue;
           const idx = pkgKey.lastIndexOf("node_modules/");
           if (idx === -1) continue;
-          const name = pkgKey.slice(idx + "node_modules/".length);
+          const fallbackName = pkgKey.slice(idx + "node_modules/".length);
+          const name = typeof meta.name === "string" && meta.name.trim() ? meta.name.trim() : fallbackName;
           if (!name) continue;
           const key = `npm:${name}@${meta.version}`;
           pkgMap.set(key, {
@@ -125,28 +211,19 @@ async function parseNpmManifests(
           });
         }
       } else if (raw.dependencies && typeof raw.dependencies === "object") {
-        for (const [name, meta] of Object.entries(raw.dependencies)) {
-          if (!meta?.version) continue;
-          const key = `npm:${name}@${meta.version}`;
-          pkgMap.set(key, {
-            name,
-            version: meta.version,
-            ecosystem: "npm",
-            manifestFile: "package-lock.json",
-          });
-        }
+        collectLockV1Deps(raw.dependencies, pkgMap, 0);
       }
     } catch {
-      // Fallback ke package.json jika lockfile rusak
+      warnings.push("Gagal mem-parse package-lock.json (JSON tidak valid); mencoba fallback ke package.json.");
     }
   }
 
   if (pkgMap.size === 0) {
-    const pkgJsonPath = path.join(projectRoot, "package.json");
-    if (await fileExists(pkgJsonPath)) {
+    const pkgJsonContent = await readManifestSafe(projectRoot, "package.json", warnings);
+    if (pkgJsonContent !== null) {
       manifests.push("package.json");
       try {
-        const raw = JSON.parse(await fs.readFile(pkgJsonPath, "utf8")) as {
+        const raw = JSON.parse(pkgJsonContent) as {
           dependencies?: Record<string, string>;
           devDependencies?: Record<string, string>;
         };
@@ -155,18 +232,19 @@ async function parseNpmManifests(
           ...(raw.devDependencies ?? {}),
         };
         for (const [name, rawVer] of Object.entries(merged)) {
-          const version = cleanVersionRange(rawVer);
-          if (!version) continue;
-          const key = `npm:${name}@${version}`;
+          if (typeof rawVer !== "string") continue;
+          const parsed = parseNpmAliasSpec(name, rawVer);
+          if (!parsed) continue;
+          const key = `npm:${parsed.name}@${parsed.version}`;
           pkgMap.set(key, {
-            name,
-            version,
+            name: parsed.name,
+            version: parsed.version,
             ecosystem: "npm",
             manifestFile: "package.json",
           });
         }
       } catch {
-        // Abaikan jika package.json tidak valid
+        warnings.push("Gagal mem-parse package.json (JSON tidak valid).");
       }
     }
   }
@@ -175,22 +253,25 @@ async function parseNpmManifests(
 }
 
 async function parsePyPiManifests(
-  projectRoot: string
+  projectRoot: string,
+  warnings: string[]
 ): Promise<{ manifests: string[]; packages: ParsedPackage[] }> {
   const manifests: string[] = [];
   const pkgMap = new Map<string, ParsedPackage>();
 
-  const reqPath = path.join(projectRoot, "requirements.txt");
-  if (await fileExists(reqPath)) {
+  const content = await readManifestSafe(projectRoot, "requirements.txt", warnings);
+  if (content !== null) {
     manifests.push("requirements.txt");
-    const content = await fs.readFile(reqPath, "utf8");
     const lines = content.split(/\r?\n/);
 
     for (const rawLine of lines) {
-      const line = rawLine.split("#")[0].trim();
+      const withoutComment = rawLine.split("#")[0];
+      const line = withoutComment.split(";")[0].trim();
       if (!line || line.startsWith("-")) continue;
 
-      const match = line.match(/^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:==|>=|~=)\s*([0-9][0-9A-Za-z._-]*)/);
+      const match = line.match(
+        /^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==|>=|~=)\s*([0-9][0-9A-Za-z._-]*)/
+      );
       if (!match) continue;
 
       const name = match[1];
@@ -209,16 +290,16 @@ async function parsePyPiManifests(
 }
 
 async function parseCratesManifests(
-  projectRoot: string
+  projectRoot: string,
+  warnings: string[]
 ): Promise<{ manifests: string[]; packages: ParsedPackage[] }> {
   const manifests: string[] = [];
   const pkgMap = new Map<string, ParsedPackage>();
 
-  const lockPath = path.join(projectRoot, "Cargo.lock");
-  if (await fileExists(lockPath)) {
+  const lockContent = await readManifestSafe(projectRoot, "Cargo.lock", warnings);
+  if (lockContent !== null) {
     manifests.push("Cargo.lock");
-    const content = await fs.readFile(lockPath, "utf8");
-    const blocks = content.split("[[package]]").slice(1);
+    const blocks = lockContent.split("[[package]]").slice(1);
 
     for (const block of blocks) {
       const nameMatch = block.match(/^\s*name\s*=\s*"([^"]+)"/m);
@@ -236,11 +317,10 @@ async function parseCratesManifests(
       });
     }
   } else {
-    const tomlPath = path.join(projectRoot, "Cargo.toml");
-    if (await fileExists(tomlPath)) {
+    const tomlContent = await readManifestSafe(projectRoot, "Cargo.toml", warnings);
+    if (tomlContent !== null) {
       manifests.push("Cargo.toml");
-      const content = await fs.readFile(tomlPath, "utf8");
-      const lines = content.split(/\r?\n/);
+      const lines = tomlContent.split(/\r?\n/);
       let inDepsSection = false;
 
       for (const rawLine of lines) {
@@ -248,7 +328,9 @@ async function parseCratesManifests(
         if (!line) continue;
 
         if (line.startsWith("[")) {
-          inDepsSection = /^\[(?:dev-|build-)?dependencies\]$/i.test(line);
+          inDepsSection =
+            /^\[(?:(?:workspace|dev-|build-)\.)?(?:dev-|build-)?dependencies\]$/i.test(line) ||
+            /^\[target\.[^\]]+\.(?:dev-|build-)?dependencies\]$/i.test(line);
           continue;
         }
 
@@ -277,12 +359,121 @@ async function parseCratesManifests(
   return { manifests, packages: Array.from(pkgMap.values()) };
 }
 
+function parseSeverityLabel(raw?: string): Severity | null {
+  if (!raw) return null;
+  const upper = raw.trim().toUpperCase();
+  if (upper === "CRITICAL") return "critical";
+  if (upper === "HIGH") return "high";
+  if (upper === "MODERATE" || upper === "MEDIUM") return "medium";
+  if (upper === "LOW") return "low";
+  if (upper === "INFO" || upper === "NONE") return "info";
+  return null;
+}
+
+function scoreToSeverity(score: number): Severity {
+  if (score >= 9.0) return "critical";
+  if (score >= 7.0) return "high";
+  if (score >= 4.0) return "medium";
+  if (score > 0.0) return "low";
+  return "info";
+}
+
+function cvss3RoundUp(val: number): number {
+  const intInput = Math.round(val * 100000);
+  if (intInput % 10000 === 0) {
+    return intInput / 100000;
+  }
+  return (Math.floor(intInput / 10000) + 1) / 10;
+}
+
+export function calculateCvssV3BaseScore(vector: string): number | null {
+  const trimmed = vector.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const numeric = Number(trimmed);
+    return Number.isFinite(numeric) && numeric >= 0 && numeric <= 10 ? numeric : null;
+  }
+
+  if (!/^CVSS:3\.[01]\//i.test(trimmed)) {
+    return null;
+  }
+
+  const metrics: Record<string, string> = {};
+  for (const part of trimmed.split("/").slice(1)) {
+    const [k, v] = part.split(":");
+    if (k && v) {
+      metrics[k.toUpperCase()] = v.toUpperCase();
+    }
+  }
+
+  const avMap: Record<string, number> = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
+  const acMap: Record<string, number> = { L: 0.77, H: 0.44 };
+  const uiMap: Record<string, number> = { N: 0.85, R: 0.62 };
+  const ciaMap: Record<string, number> = { H: 0.56, L: 0.22, N: 0 };
+
+  const scope = metrics.S;
+  if (scope !== "U" && scope !== "C") return null;
+
+  const prMap: Record<string, number> =
+    scope === "U" ? { N: 0.85, L: 0.62, H: 0.27 } : { N: 0.85, L: 0.68, H: 0.5 };
+
+  const av = avMap[metrics.AV];
+  const ac = acMap[metrics.AC];
+  const pr = prMap[metrics.PR];
+  const ui = uiMap[metrics.UI];
+  const c = ciaMap[metrics.C];
+  const i = ciaMap[metrics.I];
+  const a = ciaMap[metrics.A];
+
+  if (
+    av === undefined ||
+    ac === undefined ||
+    pr === undefined ||
+    ui === undefined ||
+    c === undefined ||
+    i === undefined ||
+    a === undefined
+  ) {
+    return null;
+  }
+
+  const iss = 1 - (1 - c) * (1 - i) * (1 - a);
+  const impact =
+    scope === "U"
+      ? 6.42 * iss
+      : 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15);
+
+  if (impact <= 0) return 0;
+
+  const exploitability = 8.22 * av * ac * pr * ui;
+  const rawScore =
+    scope === "U"
+      ? Math.min(impact + exploitability, 10)
+      : Math.min(1.08 * (impact + exploitability), 10);
+
+  return cvss3RoundUp(rawScore);
+}
+
 function mapOsvSeverity(vuln: OsvVulnMinimal): Severity {
-  const dbSev = vuln.database_specific?.severity?.toUpperCase();
-  if (dbSev === "CRITICAL") return "critical";
-  if (dbSev === "HIGH") return "high";
-  if (dbSev === "MODERATE" || dbSev === "MEDIUM") return "medium";
-  if (dbSev === "LOW") return "low";
+  const fromDb = parseSeverityLabel(vuln.database_specific?.severity);
+  if (fromDb) return fromDb;
+
+  let bestFromCvss: Severity | null = null;
+  for (const entry of vuln.severity ?? []) {
+    if (!entry.score) continue;
+    const score = calculateCvssV3BaseScore(entry.score);
+    if (score !== null) {
+      const mapped = scoreToSeverity(score);
+      if (!bestFromCvss || SEVERITY_RANK[mapped] > SEVERITY_RANK[bestFromCvss]) {
+        bestFromCvss = mapped;
+      }
+    }
+  }
+  if (bestFromCvss) return bestFromCvss;
+
+  for (const aff of vuln.affected ?? []) {
+    const fromEco = parseSeverityLabel(aff.ecosystem_specific?.severity);
+    if (fromEco) return fromEco;
+  }
 
   return "medium";
 }
@@ -332,11 +523,31 @@ async function fetchVulnDetails(
       timeoutMs,
       fetchFn
     );
-    if (!res.ok) return { id: osvId };
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return { id: osvId };
+    }
     return (await res.json()) as OsvVulnMinimal;
   } catch {
     return { id: osvId };
   }
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let cursor = 0;
+  const workerCount = Math.min(limit, items.length);
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      await worker(items[idx]);
+    }
+  });
+  await Promise.all(runners);
 }
 
 export async function auditDependencies(
@@ -353,17 +564,17 @@ export async function auditDependencies(
   const warnings: string[] = [];
 
   if (ecosystem === "auto" || ecosystem === "npm") {
-    const res = await parseNpmManifests(resolvedRoot);
+    const res = await parseNpmManifests(resolvedRoot, warnings);
     manifestFiles.push(...res.manifests);
     packages.push(...res.packages);
   }
   if (ecosystem === "auto" || ecosystem === "pypi") {
-    const res = await parsePyPiManifests(resolvedRoot);
+    const res = await parsePyPiManifests(resolvedRoot, warnings);
     manifestFiles.push(...res.manifests);
     packages.push(...res.packages);
   }
   if (ecosystem === "auto" || ecosystem === "crates") {
-    const res = await parseCratesManifests(resolvedRoot);
+    const res = await parseCratesManifests(resolvedRoot, warnings);
     manifestFiles.push(...res.manifests);
     packages.push(...res.packages);
   }
@@ -411,6 +622,7 @@ export async function auditDependencies(
       );
 
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
         warnings.push(`OSV.dev API mengembalikan HTTP ${res.status} pada batch ${Math.floor(i / BATCH_CHUNK_SIZE) + 1}.`);
         continue;
       }
@@ -436,12 +648,11 @@ export async function auditDependencies(
     }
   }
 
-  // Ambil detail hanya untuk ID kerentanan unik yang belum punya metadata lengkap
   const detailCache = new Map<string, OsvVulnMinimal>();
   const uniqueIdsToFetch = new Set<string>();
 
   for (const { minimal } of matchedPairs) {
-    if (minimal.summary || minimal.database_specific || minimal.aliases) {
+    if (minimal.summary || minimal.database_specific || minimal.aliases || minimal.severity) {
       detailCache.set(minimal.id, minimal);
     } else if (!detailCache.has(minimal.id)) {
       uniqueIdsToFetch.add(minimal.id);
@@ -449,12 +660,10 @@ export async function auditDependencies(
   }
 
   const idsArray = Array.from(uniqueIdsToFetch);
-  await Promise.all(
-    idsArray.map(async (id) => {
-      const detail = await fetchVulnDetails(id, timeoutMs, fetchFn);
-      detailCache.set(id, detail);
-    })
-  );
+  await runWithConcurrency(idsArray, MAX_DETAIL_CONCURRENCY, async (id) => {
+    const detail = await fetchVulnDetails(id, timeoutMs, fetchFn);
+    detailCache.set(id, detail);
+  });
 
   const vulnerablePackages: VulnerablePackage[] = [];
   const findings: Finding[] = [];

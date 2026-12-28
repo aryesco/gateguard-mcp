@@ -1,3 +1,4 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { assertWithinWorkspace } from "./guards.js";
@@ -6,7 +7,11 @@ import {
   type Finding,
   type SecurityReport,
 } from "./schema.js";
-import { calculateSecurityScore, computeScoreDelta } from "./scoring.js";
+import {
+  calculateSecurityScore,
+  computeScoreDelta,
+  deduplicateFindingsHighestSeverity,
+} from "./scoring.js";
 
 export interface BuildReportInput {
   target: SecurityReport["target"];
@@ -31,23 +36,85 @@ export interface SaveReportResult {
   outputFormat: "json" | "markdown";
 }
 
+const MAX_BASELINE_BYTES = 10 * 1024 * 1024; // 10 MB
+const PROTECTED_SEGMENTS = new Set([".git", ".gateguard-backups"]);
+
 const DEFAULT_DISCLAIMERS = [
   "Laporan ini dihasilkan oleh GateGuard MCP menggunakan pemeriksaan pasif dan analisis statis ringan.",
-  "Hasil bersih tidak menjamin aplikasi 100% bebas dari celah logika bisnis atau ancaman baru (zero-day).",
+  "Hasil bersih tidak menjamin aplikasi bebas dari celah logika bisnis atau ancaman baru (zero-day).",
 ];
 
-function deduplicateFindings(findings: Finding[]): Finding[] {
-  const seen = new Map<string, Finding>();
-  for (const item of findings) {
-    if (!seen.has(item.id)) {
-      seen.set(item.id, item);
+function hasProtectedSegment(relativePath: string): boolean {
+  if (!relativePath) return false;
+  return relativePath
+    .split(/[\\/]+/)
+    .some((segment) => PROTECTED_SEGMENTS.has(segment.toLowerCase()));
+}
+
+function resolveRealPathOrParent(targetPath: string): string | null {
+  const suffix: string[] = [];
+  let current = targetPath;
+
+  while (true) {
+    try {
+      const real = fsSync.realpathSync(current);
+      return suffix.length > 0 ? path.join(real, ...suffix.reverse()) : real;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "ENOENT") {
+        return null;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return null;
+      }
+      suffix.push(path.basename(current));
+      current = parent;
     }
   }
-  return Array.from(seen.values());
+}
+
+function assertNotProtectedOutputPath(resolvedRoot: string, absTarget: string): void {
+  const lexicalRel = path.relative(resolvedRoot, absTarget);
+  if (hasProtectedSegment(lexicalRel)) {
+    throw new Error(
+      `Akses ditolak: penulisan laporan ke direktori internal "${lexicalRel}" tidak diizinkan.`
+    );
+  }
+
+  try {
+    const realRoot = fsSync.realpathSync(resolvedRoot);
+    const realTarget = resolveRealPathOrParent(absTarget);
+    if (realTarget) {
+      const realRel = path.relative(realRoot, realTarget);
+      if (hasProtectedSegment(realRel)) {
+        throw new Error(
+          `Akses ditolak: path output mengarah ke direktori internal terproteksi "${realRel}".`
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("Akses ditolak:")) {
+      throw err;
+    }
+  }
+}
+
+function sanitizeSingleLine(value: string): string {
+  return value.replace(/\r?\n/g, " ").trim();
+}
+
+function formatInlineCode(value: string): string {
+  const singleLine = sanitizeSingleLine(value);
+  const runs = singleLine.match(/`+/g);
+  const maxRun = runs ? Math.max(...runs.map((m) => m.length)) : 0;
+  const fence = "`".repeat(maxRun + 1);
+  const needsPadding = singleLine.startsWith("`") || singleLine.endsWith("`");
+  return needsPadding ? `${fence} ${singleLine} ${fence}` : `${fence}${singleLine}${fence}`;
 }
 
 export function buildSecurityReport(input: BuildReportInput): SecurityReport {
-  const uniqueFindings = deduplicateFindings(input.findings);
+  const uniqueFindings = deduplicateFindingsHighestSeverity(input.findings);
   const scored = calculateSecurityScore(uniqueFindings);
   const scoreDelta = computeScoreDelta(input.baselineScore, scored.score);
   const disclaimers =
@@ -76,12 +143,18 @@ export function formatReportMarkdown(report: SecurityReport): string {
       : "";
 
   const targetLines: string[] = [];
-  if (report.target.projectName) targetLines.push(`- **Proyek:** \`${report.target.projectName}\``);
-  if (report.target.url) targetLines.push(`- **URL:** ${report.target.url}`);
-  if (report.target.fileHashSha256) targetLines.push(`- **SHA-256:** \`${report.target.fileHashSha256}\``);
+  if (report.target.projectName) {
+    targetLines.push(`- **Proyek:** ${formatInlineCode(report.target.projectName)}`);
+  }
+  if (report.target.url) {
+    targetLines.push(`- **URL:** ${sanitizeSingleLine(report.target.url)}`);
+  }
+  if (report.target.fileHashSha256) {
+    targetLines.push(`- **SHA-256:** ${formatInlineCode(report.target.fileHashSha256)}`);
+  }
 
   const lines: string[] = [
-    "# GateGuard MCP — Security Report",
+    "# GateGuard MCP \u2014 Security Report",
     "",
     `- **Tanggal:** ${report.generatedAt}`,
     ...targetLines,
@@ -108,11 +181,13 @@ export function formatReportMarkdown(report: SecurityReport): string {
       const loc = f.location?.file
         ? `${f.location.file}${f.location.lineStart ? `:${f.location.lineStart}` : ""}`
         : f.location?.url ?? "-";
-      lines.push(`### ${idx + 1}. [${f.severity.toUpperCase()}] ${f.title}`);
-      lines.push(`- **Rule:** \`${f.ruleId}\` | **Kategori:** \`${f.category}\` | **Lokasi:** \`${loc}\``);
-      if (f.evidence) lines.push(`- **Bukti:** \`${f.evidence}\``);
-      lines.push(`- **Deskripsi:** ${f.description}`);
-      lines.push(`- **Rekomendasi:** ${f.remediation}`);
+      lines.push(`### ${idx + 1}. [${f.severity.toUpperCase()}] ${sanitizeSingleLine(f.title)}`);
+      lines.push(
+        `- **Rule:** ${formatInlineCode(f.ruleId)} | **Kategori:** ${formatInlineCode(f.category)} | **Lokasi:** ${formatInlineCode(loc)}`
+      );
+      if (f.evidence) lines.push(`- **Bukti:** ${formatInlineCode(f.evidence)}`);
+      lines.push(`- **Deskripsi:** ${sanitizeSingleLine(f.description)}`);
+      lines.push(`- **Rekomendasi:** ${sanitizeSingleLine(f.remediation)}`);
       lines.push("");
     }
   }
@@ -120,7 +195,7 @@ export function formatReportMarkdown(report: SecurityReport): string {
   lines.push("## Catatan & Batasan");
   lines.push("");
   for (const note of report.disclaimers) {
-    lines.push(`- ${note}`);
+    lines.push(`- ${sanitizeSingleLine(note)}`);
   }
 
   return lines.join("\n");
@@ -135,6 +210,13 @@ export async function saveSecurityReport(
   let baselineScore: number | undefined;
   if (input.baselineReportPath) {
     const absBaseline = assertWithinWorkspace(resolvedRoot, input.baselineReportPath);
+    const stat = await fs.stat(absBaseline);
+    if (!stat.isFile()) {
+      throw new Error(`File baseline "${input.baselineReportPath}" bukan file reguler.`);
+    }
+    if (stat.size > MAX_BASELINE_BYTES) {
+      throw new Error(`File baseline "${input.baselineReportPath}" melebihi batas ukuran 10 MB.`);
+    }
     const rawBaseline = await fs.readFile(absBaseline, "utf8");
     const parsedBaseline = SecurityReportSchema.parse(JSON.parse(rawBaseline));
     baselineScore = parsedBaseline.score;
@@ -150,6 +232,7 @@ export async function saveSecurityReport(
   const defaultFile = outputFormat === "markdown" ? "security-report.md" : "security-report.json";
   const targetRel = input.outputPath ?? defaultFile;
   const absOutput = assertWithinWorkspace(resolvedRoot, targetRel);
+  assertNotProtectedOutputPath(resolvedRoot, absOutput);
 
   await fs.mkdir(path.dirname(absOutput), { recursive: true });
   const fileContent =
