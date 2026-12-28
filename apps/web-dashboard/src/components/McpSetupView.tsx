@@ -1,4 +1,5 @@
 "use client";
+import { usePersistedState } from "./DashboardStateProvider";
 
 import { useState } from "react";
 import {
@@ -139,8 +140,8 @@ const GUIDED_ACTION_TOOLS = [
 ] as const;
 
 export function McpSetupView() {
-  const [activeClient, setActiveClient] = useState<ClientKey>("cursor");
-  const [configMode, setConfigMode] = useState<ConfigMode>("npx");
+  const [activeClient, setActiveClient] = usePersistedState<ClientKey>("mcpSetup.activeClient", "cursor");
+  const [configMode, setConfigMode] = usePersistedState<ConfigMode>("mcpSetup.configMode", "npx");
   const [copiedJson, setCopiedJson] = useState(false);
   const [copiedPromptIdx, setCopiedPromptIdx] = useState<number | null>(null);
 

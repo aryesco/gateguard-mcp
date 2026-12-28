@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import type { ReactNode } from "react";
 import { AppShell } from "@/components/AppShell";
+import { DashboardStateProvider } from "@/components/DashboardStateProvider";
 import { ThemeProvider } from "@/components/ThemeProvider";
 import "./globals.css";
 
@@ -50,7 +51,9 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       </head>
       <body className="font-sans antialiased selection:bg-primary-container selection:text-on-primary-container">
         <ThemeProvider>
-          <AppShell>{children}</AppShell>
+          <DashboardStateProvider>
+            <AppShell>{children}</AppShell>
+          </DashboardStateProvider>
         </ThemeProvider>
       </body>
     </html>

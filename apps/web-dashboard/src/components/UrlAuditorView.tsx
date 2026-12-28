@@ -1,4 +1,5 @@
 "use client";
+import { usePersistedState } from "./DashboardStateProvider";
 
 import Link from "next/link";
 import { useState, type FormEvent } from "react";
@@ -274,9 +275,9 @@ function formatSourceLabel(src: SourceCheckResult): string {
 }
 
 export function UrlAuditorView() {
-  const [urlInput, setUrlInput] = useState("https://example.com");
-  const [result, setResult] = useState<UrlAuditResponse>(SAMPLE_AUDIT);
-  const [isSample, setIsSample] = useState(true);
+  const [urlInput, setUrlInput] = usePersistedState("urlAudit.urlInput", "https://example.com");
+  const [result, setResult] = usePersistedState<UrlAuditResponse>("urlAudit.result", SAMPLE_AUDIT);
+  const [isSample, setIsSample] = usePersistedState("urlAudit.isSample", true);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);

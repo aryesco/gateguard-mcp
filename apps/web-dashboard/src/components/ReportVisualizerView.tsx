@@ -1,4 +1,5 @@
 "use client";
+import { usePersistedState } from "./DashboardStateProvider";
 
 import { useRef, useState, type ChangeEvent } from "react";
 import { z } from "zod";
@@ -299,8 +300,8 @@ function ScoreRing({ score, grade }: { score: number; grade: Grade }) {
 
 export function ReportVisualizerView() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [report, setReport] = useState<ReportViewModel>(DEMO_REPORT);
-  const [activeFilter, setActiveFilter] = useState<FilterKey>("all");
+  const [report, setReport] = usePersistedState<ReportViewModel>("reports.report", DEMO_REPORT);
+  const [activeFilter, setActiveFilter] = usePersistedState<FilterKey>("reports.activeFilter", "all");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const handleImportFile = async (e: ChangeEvent<HTMLInputElement>) => {

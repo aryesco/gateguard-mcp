@@ -1,4 +1,5 @@
 "use client";
+import { usePersistedState } from "./DashboardStateProvider";
 
 import { useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import {
@@ -140,13 +141,13 @@ function getSourceBadge(src?: SourceCheckResult): {
 export function FileHashCheckerView() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [selectedFileLabel, setSelectedFileLabel] = useState(
+  const [selectedFileLabel, setSelectedFileLabel] = usePersistedState("fileHash.selectedFileLabel",
     "Stockline_1.0.0_x64-setup.exe (42.8 MB)"
   );
-  const [computedHash, setComputedHash] = useState(SAMPLE_SHA256);
-  const [expectedHash, setExpectedHash] = useState(SAMPLE_SHA256);
-  const [result, setResult] = useState<FileHashCheckResponse>(SAMPLE_RESULT);
-  const [isSample, setIsSample] = useState(true);
+  const [computedHash, setComputedHash] = usePersistedState("fileHash.computedHash", SAMPLE_SHA256);
+  const [expectedHash, setExpectedHash] = usePersistedState("fileHash.expectedHash", SAMPLE_SHA256);
+  const [result, setResult] = usePersistedState<FileHashCheckResponse>("fileHash.result", SAMPLE_RESULT);
+  const [isSample, setIsSample] = usePersistedState("fileHash.isSample", true);
   const [isDragging, setIsDragging] = useState(false);
   const [hashing, setHashing] = useState(false);
   const [checking, setChecking] = useState(false);
