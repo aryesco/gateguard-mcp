@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+.next/
+out/
+*.tsbuildinfo
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+
+# Test & coverage artifacts
+coverage/
+
+# Patch backup files & generated local reports
+*.bak
+security-report.json
+baseline-report.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vercel/

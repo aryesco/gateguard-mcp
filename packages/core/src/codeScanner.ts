@@ -1,0 +1,472 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { assertWithinWorkspace, maskSecret } from "./guards.js";
+import type { Finding, Severity } from "./schema.js";
+
+export interface SecretScanOptions {
+  includeIgnored?: boolean;
+  targetFiles?: string[];
+  maxFileSizeBytes?: number;
+}
+
+export interface SecretScanResult {
+  projectPath: string;
+  scannedFilesCount: number;
+  findings: Finding[];
+}
+
+export interface CodeScanOptions {
+  targetFiles?: string[];
+  maxFileSizeBytes?: number;
+}
+
+export interface CodeScanResult {
+  projectPath: string;
+  scannedFilesCount: number;
+  findings: Finding[];
+}
+
+const DEFAULT_IGNORED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  "target",
+  ".next",
+  ".nuxt",
+  ".turbo",
+  "coverage",
+  ".gateguard-backups",
+  "__pycache__",
+  ".venv",
+  "venv",
+]);
+
+const SCANNABLE_EXTENSIONS = new Set([
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".rs",
+  ".go",
+  ".java",
+  ".kt",
+  ".php",
+  ".rb",
+  ".cs",
+  ".env",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".ini",
+  ".cfg",
+  ".conf",
+  ".sql",
+  ".html",
+  ".sh",
+  ".ps1",
+]);
+
+const DEFAULT_MAX_FILE_SIZE = 1024 * 1024; // 1 MB
+
+interface SecretRule {
+  ruleId: string;
+  secretType: string;
+  severity: Severity;
+  regex: RegExp;
+  extractGroup?: number;
+  remediation: string;
+}
+
+const SECRET_RULES: SecretRule[] = [
+  {
+    ruleId: "SECRET_AWS_ACCESS_KEY",
+    secretType: "AWS Access Key ID",
+    severity: "critical",
+    regex: /\b(AKIA[0-9A-Z]{16})\b/g,
+    extractGroup: 1,
+    remediation: "Pindahkan AWS Access Key ke environment variable atau IAM Role, lalu segera revoke key yang terekspos.",
+  },
+  {
+    ruleId: "SECRET_GITHUB_TOKEN",
+    secretType: "GitHub Personal Access Token",
+    severity: "critical",
+    regex: /\b(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
+    extractGroup: 1,
+    remediation: "Hapus token GitHub dari kode, simpan di secret manager/env, dan segera revoke token lama di pengaturan GitHub.",
+  },
+  {
+    ruleId: "SECRET_STRIPE_LIVE_KEY",
+    secretType: "Stripe Live Secret Key",
+    severity: "critical",
+    regex: /\b(sk_live_[A-Za-z0-9]{16,})\b/g,
+    extractGroup: 1,
+    remediation: "Pindahkan Stripe secret key ke .env (tidak di-commit) dan lakukan rotasi key di Dashboard Stripe.",
+  },
+  {
+    ruleId: "SECRET_GOOGLE_API_KEY",
+    secretType: "Google API Key",
+    severity: "high",
+    regex: /\b(AIza[0-9A-Za-z\-_]{35})\b/g,
+    extractGroup: 1,
+    remediation: "Pindahkan Google API Key ke environment variable dan batasi API restrictions di Google Cloud Console.",
+  },
+  {
+    ruleId: "SECRET_PRIVATE_KEY",
+    secretType: "Private Key Material",
+    severity: "critical",
+    regex: /(-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)/g,
+    extractGroup: 1,
+    remediation: "Jangan pernah menyimpan private key di repositori kode. Simpan di secret vault dan buat ulang pasangan key baru.",
+  },
+  {
+    ruleId: "SECRET_DATABASE_URL_CREDENTIALS",
+    secretType: "Database Connection String with Password",
+    severity: "critical",
+    regex: /\b((?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s"']+:[^@\s"']+@[^\s"']+)/gi,
+    extractGroup: 1,
+    remediation: "Pindahkan connection string database ke variabel lingkungan (DATABASE_URL) dan rotasi password database.",
+  },
+  {
+    ruleId: "SECRET_GENERIC_HARDCODED",
+    secretType: "Hardcoded Credential / API Secret",
+    severity: "high",
+    regex: /\b(?:api[_-]?key|api[_-]?secret|jwt[_-]?secret|client[_-]?secret|secret[_-]?key|access[_-]?token|db[_-]?password|password)\b\s*[:=]\s*["']([^"'\s]{10,})["']/gi,
+    extractGroup: 1,
+    remediation: "Ganti nilai hardcoded dengan pembacaan environment variable (misalnya process.env.SECRET_NAME) dan tambahkan .env ke .gitignore.",
+  },
+];
+
+interface SastRule {
+  ruleId: string;
+  title: string;
+  severity: Severity;
+  cweId: string;
+  regex: RegExp;
+  description: string;
+  remediation: string;
+  codeExtensionsOnly?: boolean;
+}
+
+const SAST_RULES: SastRule[] = [
+  {
+    ruleId: "SAST_SQL_INJECTION",
+    title: "Potensi SQL Injection melalui interpolasi/penggabungan string",
+    severity: "critical",
+    cweId: "CWE-89",
+    regex: /(?:`[^`]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{[^}]+\}[^`]*`|["'][^"']*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^"']*["']\s*\+\s*[A-Za-z_$][\w$.]*)/i,
+    description: "Query SQL dibangun langsung menggunakan interpolasi template literal atau operator + yang rentan dimanipulasi input pengguna.",
+    remediation: "Gunakan parameterized query / prepared statements (placeholder ?, $1, atau ORM query builder).",
+    codeExtensionsOnly: true,
+  },
+  {
+    ruleId: "SAST_DYNAMIC_CODE_EXECUTION",
+    title: "Penggunaan eval() atau new Function() berisiko eksekusi kode arbitrer",
+    severity: "high",
+    cweId: "CWE-95",
+    regex: /\b(?:eval\s*\(|new\s+Function\s*\()/,
+    description: "Menjalankan string sebagai kode secara dinamis membuka celah Remote Code Execution atau XSS jika terpengaruh input eksternal.",
+    remediation: "Hapus eval()/new Function() dan ganti dengan parser aman (seperti JSON.parse) atau pemetaan fungsi eksplisit.",
+    codeExtensionsOnly: true,
+  },
+  {
+    ruleId: "SAST_XSS_UNSAFE_HTML",
+    title: "Potensi XSS melalui injeksi HTML langsung",
+    severity: "high",
+    cweId: "CWE-79",
+    regex: /\b(?:dangerouslySetInnerHTML|\.innerHTML\s*=|document\.write\s*\()/,
+    description: "Menyisipkan HTML mentah langsung ke DOM dapat mengeksekusi skrip berbahaya jika kontennya tidak disanitasi ketat.",
+    remediation: "Gunakan textContent / rendering deklaratif biasa, atau sanitasi HTML dengan library tepercaya (seperti DOMPurify) sebelum render.",
+    codeExtensionsOnly: true,
+  },
+  {
+    ruleId: "SAST_CORS_WILDCARD",
+    title: "Konfigurasi CORS wildcard (*) terlalu permisif di kode server",
+    severity: "medium",
+    cweId: "CWE-942",
+    regex: /(?:Access-Control-Allow-Origin["']?\s*[:,]\s*["']\*["']|\borigin\s*:\s*(?:["']\*["']|true\b))/i,
+    description: "Mengizinkan semua origin (*) di backend berisiko mengekspos endpoint API ke domain pihak ketiga yang tidak tepercaya.",
+    remediation: "Tentukan daftar allowlist origin resmi aplikasi melalui environment variable (misalnya ALLOWED_ORIGINS).",
+    codeExtensionsOnly: true,
+  },
+  {
+    ruleId: "SAST_INSECURE_COOKIE",
+    title: "Pengaturan cookie keamanan dimatikan (httpOnly: false atau secure: false)",
+    severity: "medium",
+    cweId: "CWE-614",
+    regex: /\b(?:httpOnly|secure)\s*:\s*false\b/,
+    description: "Cookie tanpa httpOnly rentan dicuri lewat XSS, dan tanpa secure dapat terkirim melalui koneksi HTTP tidak terenkripsi.",
+    remediation: "Atur httpOnly: true, secure: true (pada produksi), dan sameSite: 'lax' atau 'strict' untuk cookie sesi/autentikasi.",
+    codeExtensionsOnly: true,
+  },
+  {
+    ruleId: "SAST_HARDCODED_HTTP_URL",
+    title: "URL HTTP tidak terenkripsi terdeteksi di kode sumber",
+    severity: "low",
+    cweId: "CWE-319",
+    regex: /["']http:\/\/(?!localhost\b|127\.0\.0\.1\b|0\.0\.0\.0\b|example\.com\b|www\.w3\.org\b)[^"'\s]+["']/i,
+    description: "Endpoint eksternal yang dipanggil melalui http:// tidak terenkripsi dan rawan penyadapan (MITM).",
+    remediation: "Ubah protokol endpoint menjadi https:// agar komunikasi terenkripsi.",
+    codeExtensionsOnly: true,
+  },
+];
+
+const CODE_ONLY_EXTENSIONS = new Set([
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".rs",
+  ".go",
+  ".java",
+  ".kt",
+  ".php",
+  ".rb",
+  ".cs",
+  ".html",
+]);
+
+function isTestOrMockPath(relativePath: string): boolean {
+  const normalized = relativePath.replace(/\\/g, "/").toLowerCase();
+  return (
+    normalized.includes("/test/") ||
+    normalized.includes("/tests/") ||
+    normalized.includes("/__tests__/") ||
+    normalized.includes("/__mocks__/") ||
+    normalized.startsWith("test/") ||
+    normalized.startsWith("tests/") ||
+    /\.(test|spec)\.[a-z0-9]+$/.test(normalized)
+  );
+}
+
+function isLikelyPlaceholder(value: string): boolean {
+  const lower = value.toLowerCase();
+  return (
+    lower.includes("example") ||
+    lower.includes("placeholder") ||
+    lower.includes("changeme") ||
+    lower.includes("your_") ||
+    lower.includes("your-") ||
+    lower.includes("dummy") ||
+    lower.includes("xxxx") ||
+    lower.startsWith("${") ||
+    lower.startsWith("<")
+  );
+}
+
+function shouldScanFile(filePath: string): boolean {
+  const base = path.basename(filePath).toLowerCase();
+  if (base === ".env" || base.startsWith(".env.")) {
+    return !base.endsWith(".example") && !base.endsWith(".sample");
+  }
+  const ext = path.extname(base);
+  return SCANNABLE_EXTENSIONS.has(ext);
+}
+
+async function collectFiles(
+  projectRoot: string,
+  includeIgnored: boolean,
+  targetFiles?: string[]
+): Promise<string[]> {
+  const resolvedRoot = path.resolve(projectRoot);
+
+  if (targetFiles && targetFiles.length > 0) {
+    const validated: string[] = [];
+    for (const target of targetFiles) {
+      const absPath = assertWithinWorkspace(resolvedRoot, target);
+      try {
+        const stat = await fs.stat(absPath);
+        if (stat.isFile()) {
+          validated.push(absPath);
+        }
+      } catch {
+        // File tidak ada atau sudah dihapus; lewati dengan aman
+      }
+    }
+    return validated;
+  }
+
+  const collected: string[] = [];
+
+  async function walk(currentDir: string): Promise<void> {
+    const entries = await fs.readdir(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        if (!includeIgnored && DEFAULT_IGNORED_DIRS.has(entry.name)) {
+          continue;
+        }
+        if (entry.name === ".git") continue;
+        await walk(fullPath);
+      } else if (entry.isFile()) {
+        if (shouldScanFile(fullPath)) {
+          collected.push(fullPath);
+        }
+      }
+    }
+  }
+
+  await walk(resolvedRoot);
+  return collected;
+}
+
+async function readTextFileSafe(filePath: string, maxBytes: number): Promise<string | null> {
+  const stat = await fs.stat(filePath);
+  if (stat.size > maxBytes) return null;
+
+  const buf = await fs.readFile(filePath);
+  // Lewati file biner yang mengandung null-byte
+  if (buf.includes(0)) return null;
+
+  return buf.toString("utf8");
+}
+
+function sanitizeSnippetForEvidence(line: string, rawSecret: string): string {
+  const masked = maskSecret(rawSecret);
+  const replaced = line.trim().split(rawSecret).join(masked);
+  return replaced.length > 160 ? `${replaced.slice(0, 157)}...` : replaced;
+}
+
+export async function scanRepoSecrets(
+  projectPath: string,
+  options: SecretScanOptions = {}
+): Promise<SecretScanResult> {
+  const resolvedRoot = path.resolve(projectPath);
+  const maxBytes = options.maxFileSizeBytes ?? DEFAULT_MAX_FILE_SIZE;
+  const files = await collectFiles(resolvedRoot, options.includeIgnored ?? false, options.targetFiles);
+
+  const findings: Finding[] = [];
+  let scannedFilesCount = 0;
+
+  for (const absFile of files) {
+    const content = await readTextFileSafe(absFile, maxBytes);
+    if (content === null) continue;
+    scannedFilesCount += 1;
+
+    const relFile = path.relative(resolvedRoot, absFile).replace(/\\/g, "/");
+    const inTestFile = isTestOrMockPath(relFile);
+    const lines = content.split(/\r?\n/);
+
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx];
+      const lineNum = idx + 1;
+      const matchedSecretsOnLine = new Set<string>();
+
+      for (const rule of SECRET_RULES) {
+        rule.regex.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = rule.regex.exec(line)) !== null) {
+          const rawSecret = rule.extractGroup ? match[rule.extractGroup] : match[0];
+          if (!rawSecret || isLikelyPlaceholder(rawSecret)) {
+            continue;
+          }
+          if (matchedSecretsOnLine.has(rawSecret)) {
+            continue;
+          }
+          matchedSecretsOnLine.add(rawSecret);
+
+          const effectiveSeverity: Severity = inTestFile ? "low" : rule.severity;
+          const maskedEvidence = sanitizeSnippetForEvidence(line, rawSecret);
+
+          findings.push({
+            id: `${rule.ruleId}:${relFile}:${lineNum}`,
+            ruleId: rule.ruleId,
+            category: "secret",
+            severity: effectiveSeverity,
+            title: `${rule.secretType} terdeteksi di kode sumber`,
+            description: inTestFile
+              ? `Terdeteksi pola ${rule.secretType} di file tes/mock (${relFile}:${lineNum}). Severity diturunkan menjadi low, namun tetap disarankan memakai nilai dummy eksplisit.`
+              : `Terdeteksi ${rule.secretType} secara langsung di ${relFile} baris ${lineNum}. Kredensial yang masuk ke repositori berisiko disalahgunakan.`,
+            remediation: rule.remediation,
+            cweId: "CWE-798",
+            location: {
+              file: relFile,
+              lineStart: lineNum,
+              lineEnd: lineNum,
+            },
+            evidence: maskedEvidence,
+            patchable: true,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    projectPath: resolvedRoot,
+    scannedFilesCount,
+    findings,
+  };
+}
+
+export async function scanCodeVulnerabilities(
+  projectPath: string,
+  options: CodeScanOptions = {}
+): Promise<CodeScanResult> {
+  const resolvedRoot = path.resolve(projectPath);
+  const maxBytes = options.maxFileSizeBytes ?? DEFAULT_MAX_FILE_SIZE;
+  const files = await collectFiles(resolvedRoot, false, options.targetFiles);
+
+  const findings: Finding[] = [];
+  let scannedFilesCount = 0;
+
+  for (const absFile of files) {
+    const ext = path.extname(absFile).toLowerCase();
+    if (!CODE_ONLY_EXTENSIONS.has(ext)) continue;
+
+    const content = await readTextFileSafe(absFile, maxBytes);
+    if (content === null) continue;
+    scannedFilesCount += 1;
+
+    const relFile = path.relative(resolvedRoot, absFile).replace(/\\/g, "/");
+    const inTestFile = isTestOrMockPath(relFile);
+    const lines = content.split(/\r?\n/);
+
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx];
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("#") || trimmed.startsWith("*")) {
+        continue;
+      }
+
+      const lineNum = idx + 1;
+      for (const rule of SAST_RULES) {
+        if (rule.regex.test(line)) {
+          const effectiveSeverity: Severity = inTestFile ? "low" : rule.severity;
+          const snippet = trimmed.length > 160 ? `${trimmed.slice(0, 157)}...` : trimmed;
+
+          findings.push({
+            id: `${rule.ruleId}:${relFile}:${lineNum}`,
+            ruleId: rule.ruleId,
+            category: "sast",
+            severity: effectiveSeverity,
+            title: rule.title,
+            description: rule.description,
+            remediation: rule.remediation,
+            cweId: rule.cweId,
+            location: {
+              file: relFile,
+              lineStart: lineNum,
+              lineEnd: lineNum,
+            },
+            evidence: snippet,
+            patchable: true,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    projectPath: resolvedRoot,
+    scannedFilesCount,
+    findings,
+  };
+}

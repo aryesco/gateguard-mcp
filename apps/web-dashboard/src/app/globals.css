@@ -1,0 +1,125 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --gg-primary: #0F766E;
+  --gg-on-primary: #FFFFFF;
+  --gg-primary-container: #CCFBF1;
+  --gg-on-primary-container: #115E59;
+
+  --gg-surface: #F8FAFC;
+  --gg-on-surface: #0F172A;
+  --gg-surface-container: #FFFFFF;
+  --gg-surface-container-high: #F1F5F9;
+  --gg-on-surface-variant: #475569;
+
+  --gg-outline: #CBD5E1;
+  --gg-outline-variant: #E2E8F0;
+
+  --gg-success: #059669;
+  --gg-on-success: #1C1C1C;
+  --gg-success-container: #ECFDF5;
+  --gg-on-success-container: #065F46;
+
+  --gg-warning: #D97706;
+  --gg-on-warning: #2A2A2A;
+  --gg-warning-container: #FFFBEB;
+  --gg-on-warning-container: #92400E;
+
+  --gg-error: #E11D48;
+  --gg-on-error: #FFFFFF;
+  --gg-error-container: #FFF1F2;
+  --gg-on-error-container: #9F1239;
+
+  --gg-brand-icon-bg: rgba(56, 189, 248, 0.15);
+  --gg-brand-icon-border: rgba(56, 189, 248, 0.30);
+  --gg-brand-icon-fg: #0284C7;
+  --gg-brand-badge-bg: rgba(224, 242, 254, 0.70);
+  --gg-brand-badge-border: #BAE6FD;
+  --gg-brand-badge-fg: #0369A1;
+}
+
+.dark {
+  --gg-primary: #38BDF8;
+  --gg-on-primary: #0B0F19;
+  --gg-primary-container: #0C2D42;
+  --gg-on-primary-container: #BAE6FD;
+
+  --gg-surface: #0B0F19;
+  --gg-on-surface: #F8FAFC;
+  --gg-surface-container: #111827;
+  --gg-surface-container-high: #161E2E;
+  --gg-on-surface-variant: #94A3B8;
+
+  --gg-outline: #475569;
+  --gg-outline-variant: #1F2937;
+
+  --gg-success: #10B981;
+  --gg-on-success: #052E22;
+  --gg-success-container: #0A2E25;
+  --gg-on-success-container: #34D399;
+
+  --gg-warning: #F59E0B;
+  --gg-on-warning: #1F1400;
+  --gg-warning-container: #2D2108;
+  --gg-on-warning-container: #FBBF24;
+
+  --gg-error: #F43F5E;
+  --gg-on-error: #0B0F19;
+  --gg-error-container: #31101C;
+  --gg-on-error-container: #FB7185;
+
+  --gg-brand-icon-bg: #111827;
+  --gg-brand-icon-border: #1F2937;
+  --gg-brand-icon-fg: #38BDF8;
+  --gg-brand-badge-bg: #0C2D42;
+  --gg-brand-badge-border: #1F2937;
+  --gg-brand-badge-fg: #38BDF8;
+}
+
+@theme inline {
+  --color-primary: var(--gg-primary);
+  --color-on-primary: var(--gg-on-primary);
+  --color-primary-container: var(--gg-primary-container);
+  --color-on-primary-container: var(--gg-on-primary-container);
+
+  --color-surface: var(--gg-surface);
+  --color-on-surface: var(--gg-on-surface);
+  --color-surface-container: var(--gg-surface-container);
+  --color-surface-container-high: var(--gg-surface-container-high);
+  --color-on-surface-variant: var(--gg-on-surface-variant);
+
+  --color-outline: var(--gg-outline);
+  --color-outline-variant: var(--gg-outline-variant);
+
+  --color-success: var(--gg-success);
+  --color-on-success: var(--gg-on-success);
+  --color-success-container: var(--gg-success-container);
+  --color-on-success-container: var(--gg-on-success-container);
+
+  --color-warning: var(--gg-warning);
+  --color-on-warning: var(--gg-on-warning);
+  --color-warning-container: var(--gg-warning-container);
+  --color-on-warning-container: var(--gg-on-warning-container);
+
+  --color-error: var(--gg-error);
+  --color-on-error: var(--gg-on-error);
+  --color-error-container: var(--gg-error-container);
+  --color-on-error-container: var(--gg-on-error-container);
+
+  --color-brand-icon-bg: var(--gg-brand-icon-bg);
+  --color-brand-icon-border: var(--gg-brand-icon-border);
+  --color-brand-icon-fg: var(--gg-brand-icon-fg);
+  --color-brand-badge-bg: var(--gg-brand-badge-bg);
+  --color-brand-badge-border: var(--gg-brand-badge-border);
+  --color-brand-badge-fg: var(--gg-brand-badge-fg);
+
+  --font-sans: var(--font-inter), "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+body {
+  background-color: var(--gg-surface);
+  color: var(--gg-on-surface);
+}

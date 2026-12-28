@@ -1,0 +1,3 @@
+{
+  "buildCommand": "cd ../.. && npm run build -w @gateguard/core && npm run build -w @gateguard/web-dashboard"
+}
