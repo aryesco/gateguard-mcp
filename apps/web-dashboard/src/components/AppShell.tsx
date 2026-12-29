@@ -109,7 +109,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <a
               href="https://github.com/aryesco/gateguard-mcp"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="hidden md:inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-[6px] text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high dark:hover:bg-surface-container text-[12px] font-medium whitespace-nowrap transition-colors duration-120"
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">

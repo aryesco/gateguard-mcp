@@ -18,6 +18,24 @@ interface DashboardStateContextValue {
 }
 
 const STORAGE_KEY = "gateguard-dashboard-state";
+const MAX_STORAGE_CHARS = 2_000_000;
+const BLOCKED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isSafeStoreKey(key: string): boolean {
+  return key.length > 0 && !BLOCKED_KEYS.has(key);
+}
+
+function sanitizeStoredObject(raw: unknown): StoreMap {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const clean: StoreMap = {};
+  for (const key of Object.keys(raw as Record<string, unknown>)) {
+    if (!isSafeStoreKey(key)) continue;
+    clean[key] = (raw as Record<string, unknown>)[key];
+  }
+  return clean;
+}
 
 const DashboardStateContext = createContext<DashboardStateContextValue>({
   store: {},
@@ -31,14 +49,13 @@ export function DashboardStateProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     try {
       const raw = window.sessionStorage.getItem(STORAGE_KEY);
-      if (raw) {
+      if (raw && raw.length <= MAX_STORAGE_CHARS) {
         const parsed = JSON.parse(raw) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          setStore((prev) => ({ ...(parsed as StoreMap), ...prev }));
-        }
+        const clean = sanitizeStoredObject(parsed);
+        setStore((prev) => ({ ...clean, ...prev }));
       }
     } catch {
-      // Abaikan jika sessionStorage diblokir browser
+      // Abaikan jika sessionStorage rusak atau diblokir browser
     }
     setHydrated(true);
   }, []);
@@ -46,7 +63,10 @@ export function DashboardStateProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!hydrated) return;
     try {
-      window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+      const serialized = JSON.stringify(store);
+      if (serialized.length <= MAX_STORAGE_CHARS) {
+        window.sessionStorage.setItem(STORAGE_KEY, serialized);
+      }
     } catch {
       // Abaikan jika kuota storage penuh; state tetap tersimpan di memori tab
     }
@@ -54,6 +74,7 @@ export function DashboardStateProvider({ children }: { children: ReactNode }) {
 
   const setEntry = useCallback(
     (key: string, updater: (prev: unknown, hasPrev: boolean) => unknown) => {
+      if (!isSafeStoreKey(key)) return;
       setStore((prev) => {
         const hasPrev = Object.prototype.hasOwnProperty.call(prev, key);
         const nextVal = updater(hasPrev ? prev[key] : undefined, hasPrev);
@@ -81,7 +102,8 @@ export function usePersistedState<T>(
     initialRef.current = initialValue;
   }, [initialValue]);
 
-  const hasStored = Object.prototype.hasOwnProperty.call(store, key);
+  const safeKey = isSafeStoreKey(key);
+  const hasStored = safeKey && Object.prototype.hasOwnProperty.call(store, key);
   const value = hasStored ? (store[key] as T) : initialValue;
 
   const setValue = useCallback(

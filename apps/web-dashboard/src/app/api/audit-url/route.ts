@@ -1,4 +1,3 @@
-import { NextResponse } from "next/server";
 import { z } from "zod";
 import {
   auditUrlSecurity,
@@ -6,12 +5,17 @@ import {
   checkUrlReputation,
   type Finding,
 } from "@gateguard/core";
-import { checkRateLimit, getClientIp } from "@/lib/rateLimit";
+import { apiJson, readJsonBodySafe, sanitizePublicErrorMessage } from "@/lib/apiUtils";
+import { checkRateLimit, getClientIp, RATE_LIMIT_MAX_REQUESTS } from "@/lib/rateLimit";
 
 export const runtime = "nodejs";
 
 const AuditUrlRequestSchema = z.object({
-  url: z.string().trim().min(1, "URL wajib diisi."),
+  url: z
+    .string()
+    .trim()
+    .min(1, "URL wajib diisi.")
+    .max(2048, "URL terlalu panjang (maksimal 2048 karakter)."),
   checkReputation: z.boolean().optional().default(true),
   checkSensitiveFiles: z.boolean().optional().default(true),
 });
@@ -20,22 +24,27 @@ export async function POST(request: Request) {
   const ip = getClientIp(request);
   const limit = checkRateLimit(`audit-url:${ip}`);
   if (!limit.allowed) {
-    return NextResponse.json(
+    return apiJson(
       { error: `Terlalu banyak permintaan. Coba lagi dalam ${limit.retryAfterSec} detik.` },
-      { status: 429, headers: { "Retry-After": String(limit.retryAfterSec) } }
+      {
+        status: 429,
+        headers: {
+          "Retry-After": String(limit.retryAfterSec),
+          "X-RateLimit-Limit": String(RATE_LIMIT_MAX_REQUESTS),
+          "X-RateLimit-Remaining": "0",
+        },
+      }
     );
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Body JSON tidak valid." }, { status: 400 });
+  const bodyResult = await readJsonBodySafe(request);
+  if (!bodyResult.ok) {
+    return bodyResult.response;
   }
 
-  const parsed = AuditUrlRequestSchema.safeParse(body);
+  const parsed = AuditUrlRequestSchema.safeParse(bodyResult.data);
   if (!parsed.success) {
-    return NextResponse.json(
+    return apiJson(
       { error: parsed.error.issues[0]?.message ?? "Input URL tidak valid." },
       { status: 400 }
     );
@@ -70,27 +79,55 @@ export async function POST(request: Request) {
       }
     }
 
-    const scored = calculateSecurityScore(combinedFindings);
+    const dedupMap = new Map<string, Finding>();
+    for (const f of combinedFindings) {
+      if (!dedupMap.has(f.id)) {
+        dedupMap.set(f.id, f);
+      }
+    }
+    const uniqueFindings = Array.from(dedupMap.values());
+    const scored = calculateSecurityScore(uniqueFindings);
 
-    return NextResponse.json({
-      inputUrl: audit.inputUrl,
-      finalUrl: audit.finalUrl,
-      statusCode: audit.statusCode,
-      score: scored.score,
-      grade: scored.grade,
-      summary: scored.summary,
-      sslStatus: audit.sslStatus,
-      corsStatus: audit.corsStatus,
-      headersAudit: audit.headersAudit,
-      reputation,
-      findings: combinedFindings,
-      disclaimers,
-      cached: audit.cached,
-      auditedAt: new Date().toISOString(),
-    });
+    return apiJson(
+      {
+        inputUrl: audit.inputUrl,
+        finalUrl: audit.finalUrl,
+        statusCode: audit.statusCode,
+        score: scored.score,
+        grade: scored.grade,
+        summary: scored.summary,
+        sslStatus: audit.sslStatus,
+        corsStatus: audit.corsStatus,
+        headersAudit: audit.headersAudit,
+        reputation,
+        findings: uniqueFindings,
+        disclaimers,
+        cached: audit.cached,
+        auditedAt: new Date().toISOString(),
+      },
+      {
+        headers: {
+          "X-RateLimit-Limit": String(RATE_LIMIT_MAX_REQUESTS),
+          "X-RateLimit-Remaining": String(limit.remaining),
+        },
+      }
+    );
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Gagal melakukan audit URL.";
-    const isClientError = /SSRF|Protokol|URL tidak valid|DNS|redirect/i.test(message);
-    return NextResponse.json({ error: message }, { status: isClientError ? 400 : 502 });
+    const rawMsg = err instanceof Error ? err.message : "";
+    const isClientError = /SSRF|Protokol|URL tidak valid|kredensial|DNS|redirect/i.test(rawMsg);
+    if (isClientError) {
+      return apiJson(
+        { error: sanitizePublicErrorMessage(err, "Input URL tidak valid atau diblokir.") },
+        { status: 400 }
+      );
+    }
+
+    return apiJson(
+      {
+        error:
+          "Gagal menghubungi situs target untuk diaudit (timeout, WAF/firewall, atau gangguan jaringan).",
+      },
+      { status: 502 }
+    );
   }
 }

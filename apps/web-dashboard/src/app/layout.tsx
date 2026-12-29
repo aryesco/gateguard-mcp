@@ -19,7 +19,7 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "GateGuard MCP — Pre-Release Security Auditor & Fixer",
+  title: "GateGuard MCP \u2014 Pre-Release Security Auditor & Fixer",
   description:
     "Passive URL security auditor, client-side SHA-256 file hash checker, and Local MCP security report visualizer.",
 };

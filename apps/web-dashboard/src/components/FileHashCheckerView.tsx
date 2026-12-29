@@ -1,7 +1,6 @@
 "use client";
-import { usePersistedState } from "./DashboardStateProvider";
 
-import { useRef, useState, type ChangeEvent, type DragEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import {
   Check,
   CheckCircle2,
@@ -16,6 +15,7 @@ import {
   Upload,
   XCircle,
 } from "lucide-react";
+import { usePersistedState } from "./DashboardStateProvider";
 
 interface SourceCheckResult {
   source: "malwarebazaar" | "urlhaus" | "virustotal";
@@ -36,6 +36,8 @@ interface FileHashCheckResponse {
   disclaimer: string;
 }
 
+const SHA256_REGEX = /^[a-f0-9]{64}$/i;
+const MAX_CLIENT_FILE_BYTES = 512 * 1024 * 1024; // 512 MB client-side Web Crypto limit
 const SAMPLE_SHA256 = "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730";
 
 const SAMPLE_RESULT: FileHashCheckResponse = {
@@ -60,7 +62,7 @@ const SAMPLE_RESULT: FileHashCheckResponse = {
   ],
   cached: false,
   disclaimer:
-    "Not found in public threat databases. This confirms the file is not a known listed malware hash, but is not a 100% guarantee against new zero-day threats.",
+    "Not found in public threat databases. This confirms the file is not a known listed malware hash, but does not guarantee protection against new zero-day threats.",
 };
 
 function formatFileSize(bytes: number): string {
@@ -108,8 +110,7 @@ function getSourceBadge(src?: SourceCheckResult): {
 
   if (src.status === "not_found") {
     return {
-      label:
-        src.source === "virustotal" ? "Not Listed in VT" : "Not Found in Threat DB",
+      label: src.source === "virustotal" ? "Not Listed in VT" : "Not Found in Threat DB",
       pillClass: "bg-success-container border border-outline-variant text-on-success-container",
       dotClass: "bg-success",
     };
@@ -140,13 +141,20 @@ function getSourceBadge(src?: SourceCheckResult): {
 
 export function FileHashCheckerView() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const requestIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const [selectedFileLabel, setSelectedFileLabel] = usePersistedState("fileHash.selectedFileLabel",
+  const [selectedFileLabel, setSelectedFileLabel] = usePersistedState(
+    "fileHash.selectedFileLabel",
     "Stockline_1.0.0_x64-setup.exe (42.8 MB)"
   );
   const [computedHash, setComputedHash] = usePersistedState("fileHash.computedHash", SAMPLE_SHA256);
   const [expectedHash, setExpectedHash] = usePersistedState("fileHash.expectedHash", SAMPLE_SHA256);
-  const [result, setResult] = usePersistedState<FileHashCheckResponse>("fileHash.result", SAMPLE_RESULT);
+  const [result, setResult] = usePersistedState<FileHashCheckResponse>(
+    "fileHash.result",
+    SAMPLE_RESULT
+  );
   const [isSample, setIsSample] = usePersistedState("fileHash.isSample", true);
   const [isDragging, setIsDragging] = useState(false);
   const [hashing, setHashing] = useState(false);
@@ -154,15 +162,33 @@ export function FileHashCheckerView() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  const queryThreatFeeds = async (sha256: string, expectedRaw: string) => {
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const queryThreatFeeds = async (
+    sha256: string,
+    expectedRaw: string,
+    activeRequestId?: number,
+    warningAfterLookup?: string | null
+  ) => {
+    const reqId = activeRequestId ?? ++requestIdRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setChecking(true);
-    setErrorMsg(null);
+    setErrorMsg(warningAfterLookup ?? null);
     const cleanedExpected = expectedRaw.trim();
 
     try {
       const response = await fetch("/api/check-hash", {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           sha256,
           ...(cleanedExpected ? { expectedSha256: cleanedExpected } : {}),
@@ -170,6 +196,8 @@ export function FileHashCheckerView() {
       });
 
       const payload = (await response.json()) as FileHashCheckResponse & { error?: string };
+      if (reqId !== requestIdRef.current) return;
+
       if (!response.ok) {
         setErrorMsg(payload.error ?? `Hash lookup failed (HTTP ${response.status}).`);
         return;
@@ -177,16 +205,24 @@ export function FileHashCheckerView() {
 
       setResult(payload);
       setIsSample(false);
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (reqId !== requestIdRef.current) return;
       setErrorMsg("Network error while contacting /api/check-hash. Please try again.");
     } finally {
-      setChecking(false);
+      if (reqId === requestIdRef.current) {
+        setChecking(false);
+      }
     }
   };
 
   const processLocalFile = async (file: File) => {
-    setSelectedFileLabel(`${file.name} (${formatFileSize(file.size)})`);
-    setErrorMsg(null);
+    if (file.size > MAX_CLIENT_FILE_BYTES) {
+      setErrorMsg(
+        `Selected file (${formatFileSize(file.size)}) exceeds the 512 MB browser hashing limit. Use the Local MCP check_file_hash tool for very large files.`
+      );
+      return;
+    }
 
     if (!window.crypto?.subtle) {
       setErrorMsg(
@@ -195,18 +231,44 @@ export function FileHashCheckerView() {
       return;
     }
 
+    const reqId = ++requestIdRef.current;
+    abortRef.current?.abort();
+
+    setSelectedFileLabel(`${file.name} (${formatFileSize(file.size)})`);
+    setErrorMsg(null);
     setHashing(true);
+
     try {
       const buffer = await file.arrayBuffer();
+      if (reqId !== requestIdRef.current) return;
+
       const digest = await window.crypto.subtle.digest("SHA-256", buffer);
+      if (reqId !== requestIdRef.current) return;
+
       const hex = Array.from(new Uint8Array(digest))
         .map((b) => b.toString(16).padStart(2, "0"))
         .join("");
 
       setComputedHash(hex);
       setHashing(false);
-      await queryThreatFeeds(hex, expectedHash);
+
+      const trimmedExpected = expectedHash.trim();
+      let effectiveExpected = trimmedExpected;
+      let warning: string | null = null;
+
+      // Clear untouched sample expected hash when dropping a real file for the first time
+      if (isSample && trimmedExpected.toLowerCase() === SAMPLE_SHA256) {
+        effectiveExpected = "";
+        setExpectedHash("");
+      } else if (trimmedExpected && !SHA256_REGEX.test(trimmedExpected)) {
+        effectiveExpected = "";
+        warning =
+          "Expected SHA-256 was skipped because it is not 64 hex characters. Threat feed lookup proceeded with the computed file hash.";
+      }
+
+      await queryThreatFeeds(hex, effectiveExpected, reqId, warning);
     } catch {
+      if (reqId !== requestIdRef.current) return;
       setHashing(false);
       setErrorMsg("Failed to read or hash the selected local file.");
     }
@@ -214,6 +276,7 @@ export function FileHashCheckerView() {
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (file) {
       void processLocalFile(file);
     }
@@ -240,31 +303,44 @@ export function FileHashCheckerView() {
 
   const handleVerifyMatch = () => {
     const cleanedExpected = expectedHash.trim();
-    if (cleanedExpected && !/^[a-f0-9]{64}$/i.test(cleanedExpected)) {
+    if (cleanedExpected && !SHA256_REGEX.test(cleanedExpected)) {
       setErrorMsg("Expected SHA-256 must be exactly 64 hexadecimal characters.");
       return;
     }
-    void queryThreatFeeds(computedHash, cleanedExpected);
-  };
-
-  const handleCopyHash = () => {
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(computedHash).catch(() => {});
+    if (!SHA256_REGEX.test(computedHash.trim())) {
+      setErrorMsg("Computed hash is invalid. Please select a local file first.");
+      return;
     }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    void queryThreatFeeds(computedHash.trim(), cleanedExpected);
   };
 
-  const liveMatchState: boolean | null = (() => {
-    const trimmedExpected = expectedHash.trim().toLowerCase();
-    if (!trimmedExpected) return null;
-    return computedHash.trim().toLowerCase() === trimmedExpected;
-  })();
+  const handleCopyHash = async () => {
+    setErrorMsg(null);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        setErrorMsg("Clipboard API is unavailable in this browser context.");
+        return;
+      }
+      await navigator.clipboard.writeText(computedHash);
+      setCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setErrorMsg("Failed to copy SHA-256 hash to clipboard.");
+    }
+  };
 
-  const checksumMatch = isSample ? liveMatchState : result.checksumMatch;
+  const trimmedExpected = expectedHash.trim().toLowerCase();
+  const hasInvalidExpectedFormat =
+    trimmedExpected.length > 0 && !SHA256_REGEX.test(trimmedExpected);
+  const checksumMatch: boolean | null =
+    !trimmedExpected || hasInvalidExpectedFormat
+      ? null
+      : computedHash.trim().toLowerCase() === trimmedExpected;
 
-  const mbSource = result.sourcesChecked.find((s) => s.source === "malwarebazaar");
-  const vtSource = result.sourcesChecked.find((s) => s.source === "virustotal");
+  const sourcesChecked = Array.isArray(result?.sourcesChecked) ? result.sourcesChecked : [];
+  const mbSource = sourcesChecked.find((s) => s.source === "malwarebazaar");
+  const vtSource = sourcesChecked.find((s) => s.source === "virustotal");
   const mbBadge = getSourceBadge(mbSource);
   const vtBadge = getSourceBadge(vtSource);
 
@@ -278,7 +354,7 @@ export function FileHashCheckerView() {
           <div className="flex items-center gap-3 min-w-0">
             <Lock size={18} className="text-on-success-container shrink-0" aria-hidden="true" />
             <p className="text-[13px] text-on-success-container">
-              100% Client-Side SHA-256 Hashing — Your installer file never leaves your browser.
+              {"100% Client-Side SHA-256 Hashing \u2014 Your installer file never leaves your browser."}
             </p>
           </div>
           {isSample ? (
@@ -333,7 +409,7 @@ export function FileHashCheckerView() {
                 Drop installer or archive to verify (.exe, .msi, .apk, .zip)
               </h1>
               <p className="text-[13px] text-on-surface-variant max-w-md">
-                Computed locally via Web Crypto API. Only the resulting hash is queried against threat feeds.
+                Computed locally via Web Crypto API (up to 512 MB). Only the resulting hash is queried against threat feeds.
               </p>
             </div>
             <div>
@@ -395,6 +471,11 @@ export function FileHashCheckerView() {
                 placeholder="Paste 64-character hex SHA-256..."
                 className="w-full rounded-[6px] bg-surface-container-high border border-outline-variant px-3 py-2 font-mono text-[12px] text-on-surface placeholder:text-on-surface-variant focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary resize-none"
               />
+              {hasInvalidExpectedFormat && (
+                <p className="text-[11px] text-on-warning-container">
+                  Expected SHA-256 must be exactly 64 hexadecimal characters.
+                </p>
+              )}
             </div>
           </div>
 
@@ -462,7 +543,7 @@ export function FileHashCheckerView() {
                 className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface-container-high border border-outline-variant text-on-surface-variant text-[12px] font-medium whitespace-nowrap"
               >
                 <Minus size={14} aria-hidden="true" />
-                <span>No Expected Hash</span>
+                <span>{hasInvalidExpectedFormat ? "Invalid Expected Format" : "No Expected Hash"}</span>
               </span>
             )}
           </header>
@@ -478,7 +559,7 @@ export function FileHashCheckerView() {
               </code>
               <button
                 type="button"
-                onClick={handleCopyHash}
+                onClick={() => void handleCopyHash()}
                 className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-[6px] bg-surface-container border border-outline-variant text-on-surface text-[12px] font-medium hover:bg-surface-container-high hover:border-outline shadow-sm dark:shadow-none whitespace-nowrap transition-colors duration-120 cursor-pointer"
               >
                 {copied ? (
@@ -544,7 +625,7 @@ export function FileHashCheckerView() {
             <Info size={18} className="text-on-warning-container shrink-0 mt-0.5" aria-hidden="true" />
             <p className="text-[13px] text-on-warning-container">
               {result.disclaimer ||
-                "Not found in public threat databases. This confirms the file is not a known listed malware hash, but is not a 100% guarantee against new zero-day threats."}
+                "Not found in public threat databases. This confirms the file is not a known listed malware hash, but does not guarantee protection against new zero-day threats."}
             </p>
           </div>
         </article>

@@ -1,14 +1,17 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
   applySecurityPatch,
+  assertWithinWorkspace,
   auditDependencies,
   auditUrlSecurity,
   buildSecurityReport,
   calculateSecurityScore,
   checkFileHash,
   checkUrlReputation,
+  formatReportMarkdown,
   saveSecurityReport,
   scanCodeVulnerabilities,
   scanRepoSecrets,
@@ -22,7 +25,10 @@ export interface GateGuardServerDeps {
   lookupFn?: DnsLookupLike;
   virusTotalApiKey?: string;
   abuseChAuthKey?: string;
+  allowedRoots?: string[];
 }
+
+const MAX_ERROR_MESSAGE_LENGTH = 500;
 
 function okResult(payload: unknown) {
   return {
@@ -30,8 +36,29 @@ function okResult(payload: unknown) {
   };
 }
 
-function errorResult(err: unknown, hint?: string) {
-  const message = err instanceof Error ? err.message : String(err);
+function collectSensitiveTokens(deps: GateGuardServerDeps): string[] {
+  const candidates = [
+    deps.virusTotalApiKey,
+    deps.abuseChAuthKey,
+    process.env.VIRUSTOTAL_API_KEY,
+    process.env.ABUSECH_AUTH_KEY,
+  ];
+  return candidates.filter((v): v is string => typeof v === "string" && v.trim().length >= 8);
+}
+
+function sanitizeErrorMessage(err: unknown, sensitiveTokens: string[]): string {
+  let message = err instanceof Error ? err.message : String(err);
+  for (const token of sensitiveTokens) {
+    message = message.split(token).join("[REDACTED]");
+  }
+  message = message.replace(/\r?\n+/g, " ").trim();
+  if (message.length > MAX_ERROR_MESSAGE_LENGTH) {
+    return `${message.slice(0, MAX_ERROR_MESSAGE_LENGTH - 3)}...`;
+  }
+  return message || "Terjadi kesalahan internal saat memproses permintaan.";
+}
+
+function makeErrorResult(sensitiveTokens: string[], err: unknown, hint?: string) {
   return {
     isError: true as const,
     content: [
@@ -39,7 +66,7 @@ function errorResult(err: unknown, hint?: string) {
         type: "text" as const,
         text: JSON.stringify(
           {
-            error: message,
+            error: sanitizeErrorMessage(err, sensitiveTokens),
             ...(hint ? { hint } : {}),
           },
           null,
@@ -50,11 +77,54 @@ function errorResult(err: unknown, hint?: string) {
   };
 }
 
+function assertWithinAllowedRoots(targetPath: string, allowedRoots?: string[]): string {
+  const resolved = path.resolve(targetPath);
+  if (!allowedRoots || allowedRoots.length === 0) {
+    return resolved;
+  }
+
+  for (const root of allowedRoots) {
+    const resolvedRoot = path.resolve(root);
+    try {
+      assertWithinWorkspace(resolvedRoot, resolved);
+      return resolved;
+    } catch {
+      // Coba root berikutnya yang diizinkan
+    }
+  }
+
+  throw new Error(
+    `Akses ditolak: path "${targetPath}" berada di luar daftar direktori yang diizinkan (GATEGUARD_ALLOWED_ROOTS).`
+  );
+}
+
+async function assertExistingProjectDirectory(
+  projectPath: string,
+  allowedRoots?: string[]
+): Promise<string> {
+  const resolved = assertWithinAllowedRoots(projectPath, allowedRoots);
+  try {
+    const stat = await fs.stat(resolved);
+    if (!stat.isDirectory()) {
+      throw new Error(`Path "${projectPath}" bukan direktori proyek yang valid.`);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("bukan direktori")) {
+      throw err;
+    }
+    throw new Error(`Direktori proyek "${projectPath}" tidak ditemukan atau tidak dapat diakses.`);
+  }
+  return resolved;
+}
+
 export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer {
   const server = new McpServer({
     name: "gateguard-mcp",
     version: "0.1.0",
   });
+
+  const sensitiveTokens = collectSensitiveTokens(deps);
+  const errorResult = (err: unknown, hint?: string) => makeErrorResult(sensitiveTokens, err, hint);
 
   // 1. audit_url_security (Read-Only)
   server.registerTool(
@@ -64,7 +134,7 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
       description:
         "Menjalankan audit keamanan pasif pada URL publik (6 Security Headers, HTTPS/SSL, CORS, kebocoran .env/.git, dan reputasi malware/phishing URLhaus/VirusTotal). Hanya untuk pemeriksaan pasif; tidak mengirim payload serangan aktif.",
       inputSchema: {
-        url: z.string().url().describe("URL website publik yang diawali http:// atau https://"),
+        url: z.string().min(1).max(2048).url().describe("URL website publik yang diawali http:// atau https://"),
         check_reputation: z
           .boolean()
           .default(true)
@@ -117,7 +187,14 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
           }
         }
 
-        const scored = calculateSecurityScore(combinedFindings);
+        const uniqueFindingsMap = new Map<string, Finding>();
+        for (const f of combinedFindings) {
+          if (!uniqueFindingsMap.has(f.id)) {
+            uniqueFindingsMap.set(f.id, f);
+          }
+        }
+        const uniqueFindings = Array.from(uniqueFindingsMap.values());
+        const scored = calculateSecurityScore(uniqueFindings);
 
         return okResult({
           input_url: audit.inputUrl,
@@ -137,7 +214,7 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
                 cached: reputation.cached,
               }
             : null,
-          findings: combinedFindings,
+          findings: uniqueFindings,
           disclaimers,
           cached: audit.cached,
         });
@@ -160,14 +237,20 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
       inputSchema: {
         file_path: z
           .string()
+          .min(1)
+          .max(1024)
           .optional()
           .describe("Path file lokal (.exe, .msi, .apk, .zip, dll.) yang akan dihitung hash SHA-256-nya"),
         sha256: z
           .string()
+          .min(1)
+          .max(128)
           .optional()
           .describe("Hash SHA-256 (64 karakter hex) jika ingin mengecek hash secara langsung"),
         expected_sha256: z
           .string()
+          .min(1)
+          .max(128)
           .optional()
           .describe("Checksum SHA-256 resmi untuk verifikasi integritas file"),
       },
@@ -180,9 +263,20 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
     },
     async ({ file_path, sha256, expected_sha256 }) => {
       try {
+        if (file_path && sha256) {
+          return errorResult(
+            new Error("Harap berikan salah satu saja: file_path atau sha256 (jangan keduanya bersamaan)."),
+            "Gunakan file_path untuk menghitung hash file lokal, atau sha256 untuk memeriksa hash secara langsung."
+          );
+        }
+
+        const safeFilePath = file_path
+          ? assertWithinAllowedRoots(file_path, deps.allowedRoots)
+          : undefined;
+
         const result = await checkFileHash(
           {
-            filePath: file_path,
+            filePath: safeFilePath,
             sha256,
             expectedSha256: expected_sha256,
           },
@@ -219,13 +313,14 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
       description:
         "Memindai folder proyek lokal untuk menemukan API key, token, password, atau private key yang hardcoded. Seluruh nilai rahasia disamarkan (masked) sebelum dikembalikan agar tidak bocor ke LLM.",
       inputSchema: {
-        project_path: z.string().min(1).describe("Path direktori root proyek lokal yang akan dipindai"),
+        project_path: z.string().min(1).max(1024).describe("Path direktori root proyek lokal yang akan dipindai"),
         include_ignored: z
           .boolean()
           .default(false)
           .describe("Sertakan folder yang biasanya diabaikan seperti dist/build (default: false)"),
         target_files: z
-          .array(z.string())
+          .array(z.string().min(1).max(512))
+          .max(500)
           .optional()
           .describe("Daftar path file relatif opsional untuk re-scan cepat setelah patching"),
       },
@@ -238,7 +333,8 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
     },
     async ({ project_path, include_ignored, target_files }) => {
       try {
-        const result = await scanRepoSecrets(project_path, {
+        const safeProjectPath = await assertExistingProjectDirectory(project_path, deps.allowedRoots);
+        const result = await scanRepoSecrets(safeProjectPath, {
           includeIgnored: include_ignored,
           targetFiles: target_files,
         });
@@ -252,7 +348,7 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
       } catch (err) {
         return errorResult(
           err,
-          "Pastikan project_path adalah direktori yang valid dan seluruh target_files berada di dalam workspace tersebut."
+          "Pastikan project_path adalah direktori yang ada, valid, dan seluruh target_files berada di dalam workspace tersebut."
         );
       }
     }
@@ -266,7 +362,7 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
       description:
         "Membaca file manifes proyek (package-lock.json/package.json, requirements.txt, Cargo.lock/Cargo.toml) lalu memeriksa celah CVE resmi ke OSV.dev API secara batch tanpa biaya.",
       inputSchema: {
-        project_path: z.string().min(1).describe("Path direktori root proyek lokal"),
+        project_path: z.string().min(1).max(1024).describe("Path direktori root proyek lokal"),
         ecosystem: z
           .enum(["npm", "pypi", "crates", "auto"])
           .default("auto")
@@ -281,7 +377,8 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
     },
     async ({ project_path, ecosystem }) => {
       try {
-        const result = await auditDependencies(project_path, {
+        const safeProjectPath = await assertExistingProjectDirectory(project_path, deps.allowedRoots);
+        const result = await auditDependencies(safeProjectPath, {
           ecosystem,
           fetchFn: deps.fetchFn,
         });
@@ -296,7 +393,7 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
           warnings: result.warnings,
         });
       } catch (err) {
-        return errorResult(err, "Pastikan project_path valid dan dapat dibaca.");
+        return errorResult(err, "Pastikan project_path adalah direktori proyek yang ada dan dapat dibaca.");
       }
     }
   );
@@ -309,9 +406,10 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
       description:
         "Mendeteksi pola kode rawan serangan di proyek lokal (SQL Injection, eval/new Function, XSS unsafe HTML, CORS wildcard, cookie tidak aman, HTTP hardcoded). Mendukung target_files untuk re-scan cepat pasca tambalan.",
       inputSchema: {
-        project_path: z.string().min(1).describe("Path direktori root proyek lokal"),
+        project_path: z.string().min(1).max(1024).describe("Path direktori root proyek lokal"),
         target_files: z
-          .array(z.string())
+          .array(z.string().min(1).max(512))
+          .max(500)
           .optional()
           .describe("Daftar path file relatif opsional untuk memindai file tertentu saja"),
       },
@@ -324,7 +422,8 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
     },
     async ({ project_path, target_files }) => {
       try {
-        const result = await scanCodeVulnerabilities(project_path, {
+        const safeProjectPath = await assertExistingProjectDirectory(project_path, deps.allowedRoots);
+        const result = await scanCodeVulnerabilities(safeProjectPath, {
           targetFiles: target_files,
         });
 
@@ -337,7 +436,7 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
       } catch (err) {
         return errorResult(
           err,
-          "Pastikan project_path valid dan seluruh target_files berada di dalam workspace."
+          "Pastikan project_path adalah direktori yang valid dan seluruh target_files berada di dalam workspace."
         );
       }
     }
@@ -351,16 +450,17 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
       description:
         "Menambal celah keamanan pada file di dalam project_path secara presisi. ATURAN WAJIB: Selalu panggil dengan dry_run: true terlebih dahulu untuk memperlihatkan unified_diff kepada pengguna dan meminta persetujuan eksplisit. Hanya panggil dry_run: false setelah pengguna menyetujui, lalu segera jalankan scan ulang pada file tersebut.",
       inputSchema: {
-        project_path: z.string().min(1).describe("Path direktori root proyek lokal"),
-        file_path: z.string().min(1).describe("Path file relatif di dalam project_path yang akan ditambal"),
+        project_path: z.string().min(1).max(1024).describe("Path direktori root proyek lokal"),
+        file_path: z.string().min(1).max(512).describe("Path file relatif di dalam project_path yang akan ditambal"),
         original_snippet: z
           .string()
           .min(1)
+          .max(200_000)
           .describe("Potongan kode asli persis (harus cocok tepat satu kali di file target)"),
         patched_snippet: z
           .string()
-          .min(1)
-          .describe("Potongan kode perbaikan yang menggantikan original_snippet"),
+          .max(200_000)
+          .describe("Potongan kode perbaikan yang menggantikan original_snippet (boleh kosong untuk menghapus baris rentan)"),
         dry_run: z
           .boolean()
           .default(true)
@@ -375,8 +475,9 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
     },
     async ({ project_path, file_path, original_snippet, patched_snippet, dry_run }) => {
       try {
+        const safeProjectPath = await assertExistingProjectDirectory(project_path, deps.allowedRoots);
         const result = await applySecurityPatch({
-          projectPath: project_path,
+          projectPath: safeProjectPath,
           filePath: file_path,
           originalSnippet: original_snippet,
           patchedSnippet: patched_snippet,
@@ -395,7 +496,7 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
       } catch (err) {
         return errorResult(
           err,
-          "Pastikan file_path berada di dalam project_path dan original_snippet cocok tepat satu kali."
+          "Pastikan project_path valid, file_path berada di dalam project_path (bukan .git), dan original_snippet cocok tepat satu kali."
         );
       }
     }
@@ -411,15 +512,21 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
       inputSchema: {
         project_path: z
           .string()
+          .min(1)
+          .max(1024)
           .optional()
           .describe("Path direktori root proyek lokal (diperlukan untuk menyimpan file laporan dan audit kode)"),
         url: z
           .string()
+          .min(1)
+          .max(2048)
           .url()
           .optional()
           .describe("URL staging/produksi opsional untuk digabungkan ke laporan"),
         baseline_report_path: z
           .string()
+          .min(1)
+          .max(512)
           .optional()
           .describe("Path relatif file baseline JSON di dalam project_path untuk menghitung score_delta"),
         output_format: z
@@ -428,6 +535,8 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
           .describe("Format file laporan: json (default, kompatibel Web Dashboard) atau markdown"),
         output_path: z
           .string()
+          .min(1)
+          .max(512)
           .optional()
           .describe("Nama/path relatif file output di dalam project_path (default: security-report.json atau security-report.md)"),
       },
@@ -447,26 +556,40 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
           );
         }
 
+        if (!project_path && (baseline_report_path || output_path)) {
+          return errorResult(
+            new Error("Parameter baseline_report_path dan output_path memerlukan project_path."),
+            "Sertakan project_path jika ingin membaca file baseline atau menyimpan file laporan ke disk."
+          );
+        }
+
         const findings: Finding[] = [];
         const disclaimers = new Set<string>();
+        const warnings: string[] = [];
         const target: { url?: string; projectName?: string } = {};
 
+        let safeProjectPath: string | undefined;
         if (project_path) {
-          target.projectName = path.basename(path.resolve(project_path));
+          safeProjectPath = await assertExistingProjectDirectory(project_path, deps.allowedRoots);
+          target.projectName = path.basename(safeProjectPath);
           const [secrets, depsAudit, codeScan] = await Promise.all([
-            scanRepoSecrets(project_path),
-            auditDependencies(project_path, { fetchFn: deps.fetchFn }),
-            scanCodeVulnerabilities(project_path),
+            scanRepoSecrets(safeProjectPath),
+            auditDependencies(safeProjectPath, { fetchFn: deps.fetchFn }),
+            scanCodeVulnerabilities(safeProjectPath),
           ]);
           findings.push(...secrets.findings, ...depsAudit.findings, ...codeScan.findings);
+          for (const warning of depsAudit.warnings) {
+            warnings.push(warning);
+            disclaimers.add(`Peringatan audit dependensi: ${warning}`);
+          }
         }
 
         if (url) {
-          target.url = url;
           const urlAudit = await auditUrlSecurity(url, {
             fetchFn: deps.fetchFn,
             lookupFn: deps.lookupFn,
           });
+          target.url = urlAudit.finalUrl;
           findings.push(...urlAudit.findings);
           for (const d of urlAudit.disclaimers) disclaimers.add(d);
 
@@ -499,9 +622,9 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
                 "Hasil bersih bukan jaminan 100% bebas dari celah logika bisnis atau ancaman zero-day.",
               ];
 
-        if (project_path) {
+        if (safeProjectPath) {
           const saved = await saveSecurityReport({
-            projectPath: project_path,
+            projectPath: safeProjectPath,
             target,
             findings,
             baselineReportPath: baseline_report_path,
@@ -519,6 +642,7 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
             findings_count: saved.report.findings.length,
             saved_report_path: saved.savedReportPath,
             output_format: saved.outputFormat,
+            warnings,
           });
         }
 
@@ -536,7 +660,12 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
           summary_by_severity: inMemoryReport.summary,
           findings_count: inMemoryReport.findings.length,
           saved_report_path: null,
+          output_format,
+          warnings,
           report: inMemoryReport,
+          ...(output_format === "markdown"
+            ? { markdown: formatReportMarkdown(inMemoryReport) }
+            : {}),
         });
       } catch (err) {
         return errorResult(

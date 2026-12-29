@@ -1,8 +1,7 @@
 "use client";
-import { usePersistedState } from "./DashboardStateProvider";
 
 import Link from "next/link";
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -17,6 +16,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import { usePersistedState } from "./DashboardStateProvider";
 
 type Severity = "critical" | "high" | "medium" | "low" | "info";
 type Grade = "A" | "B" | "C" | "D" | "F";
@@ -80,6 +80,8 @@ interface UrlAuditResponse {
   auditedAt: string;
 }
 
+const MAX_URL_LENGTH = 2048;
+
 const HEADER_META: Record<
   string,
   { displayName: string; fixSnippet: string; presentNote: string; missingNote: string }
@@ -126,18 +128,15 @@ const HEADER_META: Record<
   },
 };
 
-const EXAMPLE_URLS = [
-  "https://example.com",
-  "https://github.com",
-];
+const EXAMPLE_URLS = ["https://example.com", "https://github.com"];
 
 const SAMPLE_AUDIT: UrlAuditResponse = {
   inputUrl: "https://staging-checkout.acme-pay.dev",
   finalUrl: "https://staging-checkout.acme-pay.dev/",
   statusCode: 200,
-  score: 68,
+  score: 75,
   grade: "C",
-  summary: { critical: 0, high: 1, medium: 3, low: 2, info: 0 },
+  summary: { critical: 0, high: 0, medium: 3, low: 2, info: 0 },
   sslStatus: "https",
   corsStatus: "wildcard",
   headersAudit: [
@@ -145,14 +144,14 @@ const SAMPLE_AUDIT: UrlAuditResponse = {
       header: "content-security-policy",
       present: false,
       value: null,
-      severity: "high",
+      severity: "medium",
       recommendation: HEADER_META["content-security-policy"].missingNote,
     },
     {
       header: "strict-transport-security",
       present: true,
       value: "max-age=31536000; includeSubDomains",
-      severity: "low",
+      severity: "medium",
       recommendation: HEADER_META["strict-transport-security"].presentNote,
     },
     {
@@ -173,14 +172,14 @@ const SAMPLE_AUDIT: UrlAuditResponse = {
       header: "referrer-policy",
       present: false,
       value: null,
-      severity: "medium",
+      severity: "low",
       recommendation: HEADER_META["referrer-policy"].missingNote,
     },
     {
       header: "permissions-policy",
       present: false,
       value: null,
-      severity: "medium",
+      severity: "low",
       recommendation: HEADER_META["permissions-policy"].missingNote,
     },
   ],
@@ -196,13 +195,50 @@ const SAMPLE_AUDIT: UrlAuditResponse = {
     disclaimer:
       "Passive audit only. Clean results do not guarantee protection against zero-day threats or authenticated backend flaws.",
   },
-  findings: [],
+  findings: [
+    {
+      id: "CORS_WILDCARD:https://staging-checkout.acme-pay.dev",
+      ruleId: "CORS_WILDCARD",
+      category: "cors",
+      severity: "medium",
+      title: "Wildcard CORS policy (*) allows any origin to read responses",
+      description:
+        "Access-Control-Allow-Origin: * exposes endpoint responses to untrusted cross-origin sites.",
+      remediation:
+        "Restrict Access-Control-Allow-Origin to explicit trusted origins if the endpoint is not fully public.",
+      location: { url: "https://staging-checkout.acme-pay.dev/" },
+      evidence: "Access-Control-Allow-Origin: *",
+    },
+  ],
   disclaimers: [
     "Passive audit only. Clean results do not guarantee protection against zero-day threats or authenticated backend flaws.",
   ],
   cached: false,
   auditedAt: "2026-12-27T06:04:18.000Z",
 };
+
+function validateClientUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "Please enter a valid http:// or https:// URL.";
+  }
+  if (trimmed.length > MAX_URL_LENGTH) {
+    return `URL is too long (maximum ${MAX_URL_LENGTH} characters).`;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "Invalid URL format. Include http:// or https://.";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "Only http:// and https:// URLs are supported.";
+  }
+  if (parsed.username || parsed.password) {
+    return "URLs containing embedded credentials (username/password) are not allowed.";
+  }
+  return null;
+}
 
 function formatUtc(iso: string): string {
   const date = new Date(iso);
@@ -275,6 +311,10 @@ function formatSourceLabel(src: SourceCheckResult): string {
 }
 
 export function UrlAuditorView() {
+  const requestIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [urlInput, setUrlInput] = usePersistedState("urlAudit.urlInput", "https://example.com");
   const [result, setResult] = usePersistedState<UrlAuditResponse>("urlAudit.result", SAMPLE_AUDIT);
   const [isSample, setIsSample] = usePersistedState("urlAudit.isSample", true);
@@ -282,13 +322,26 @@ export function UrlAuditorView() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
   const runAudit = async (targetUrl: string) => {
-    const trimmed = targetUrl.trim();
-    if (!trimmed) {
-      setErrorMsg("Please enter a valid http:// or https:// URL.");
+    const validationErr = validateClientUrl(targetUrl);
+    if (validationErr) {
+      setErrorMsg(validationErr);
       return;
     }
 
+    const reqId = ++requestIdRef.current;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const trimmed = targetUrl.trim();
     setLoading(true);
     setErrorMsg(null);
 
@@ -296,6 +349,7 @@ export function UrlAuditorView() {
       const response = await fetch("/api/audit-url", {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           url: trimmed,
           checkReputation: true,
@@ -304,6 +358,8 @@ export function UrlAuditorView() {
       });
 
       const payload = (await response.json()) as UrlAuditResponse & { error?: string };
+      if (reqId !== requestIdRef.current) return;
+
       if (!response.ok) {
         setErrorMsg(payload.error ?? `Audit failed (HTTP ${response.status}).`);
         return;
@@ -311,10 +367,14 @@ export function UrlAuditorView() {
 
       setResult(payload);
       setIsSample(false);
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (reqId !== requestIdRef.current) return;
       setErrorMsg("Network error while contacting /api/audit-url. Please try again.");
     } finally {
-      setLoading(false);
+      if (reqId === requestIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -323,26 +383,41 @@ export function UrlAuditorView() {
     void runAudit(urlInput);
   };
 
-  const handleCopy = (key: string, text: string) => {
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(text).catch(() => {});
+  const handleCopy = async (key: string, text: string) => {
+    setErrorMsg(null);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        setErrorMsg("Clipboard API is unavailable in this browser context.");
+        return;
+      }
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 1500);
+    } catch {
+      setErrorMsg("Failed to copy fix snippet to clipboard.");
     }
-    setCopiedKey(key);
-    setTimeout(() => {
-      setCopiedKey((prev) => (prev === key ? null : prev));
-    }, 1500);
   };
+
+  const safeHeadersAudit = Array.isArray(result?.headersAudit) ? result.headersAudit : [];
+  const safeFindings = Array.isArray(result?.findings) ? result.findings : [];
+  const safeDisclaimers = Array.isArray(result?.disclaimers) ? result.disclaimers : [];
+  const safeSourcesChecked = Array.isArray(result?.reputation?.sourcesChecked)
+    ? result.reputation.sourcesChecked
+    : [];
 
   const circumference = 263.89;
   const clampedScore = Math.max(0, Math.min(100, result.score));
   const strokeDashoffset = circumference * (1 - clampedScore / 100);
   const scoreVisual = getScoreVisual(result.grade);
 
-  const missingHeadersCount = result.headersAudit.filter((h) => !h.present).length;
-  const sensitiveExposed = result.findings.some(
+  const missingHeadersCount = safeHeadersAudit.filter((h) => !h.present).length;
+  const sensitiveExposed = safeFindings.some(
     (f) => f.ruleId === "EXPOSURE_DOT_ENV" || f.ruleId === "EXPOSURE_GIT_CONFIG"
   );
-  const nonHeaderFindings = result.findings.filter((f) => f.category !== "headers");
+  const nonHeaderFindings = safeFindings.filter((f) => f.category !== "headers");
 
   const repStatus = result.reputation?.reputation ?? "unknown";
 
@@ -365,11 +440,11 @@ export function UrlAuditorView() {
 
           {isSample ? (
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-container border border-outline-variant text-on-surface-variant font-mono text-[11px]">
-              Sample Preview • Run Audit for Live Data
+              {"Sample Preview \u2022 Run Audit for Live Data"}
             </span>
           ) : (
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-success-container border border-outline-variant text-on-success-container font-mono text-[11px]">
-              Live Result{result.cached ? " (Cached)" : ""} • HTTP {result.statusCode}
+              {`Live Result${result.cached ? " (Cached)" : ""} \u2022 HTTP ${result.statusCode}`}
             </span>
           )}
         </div>
@@ -387,6 +462,7 @@ export function UrlAuditorView() {
               <input
                 id="target-url-input"
                 type="url"
+                maxLength={MAX_URL_LENGTH}
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
                 placeholder="https://your-staging-app.com"
@@ -728,7 +804,7 @@ export function UrlAuditorView() {
             </p>
 
             <div className="flex flex-wrap items-center gap-2">
-              {(result.reputation?.sourcesChecked ?? []).map((src) => (
+              {safeSourcesChecked.map((src) => (
                 <span
                   key={src.source}
                   title={src.detail ?? src.status}
@@ -768,7 +844,7 @@ export function UrlAuditorView() {
             </p>
           </div>
           <span className="font-mono text-[12px] text-on-surface-variant tabular-nums">
-            {result.headersAudit.length} headers checked
+            {safeHeadersAudit.length} headers checked
           </span>
         </div>
 
@@ -792,7 +868,7 @@ export function UrlAuditorView() {
               </tr>
             </thead>
             <tbody className="divide-y divide-outline-variant">
-              {result.headersAudit.map((item) => {
+              {safeHeadersAudit.map((item) => {
                 const meta = HEADER_META[item.header.toLowerCase()];
                 const displayName = meta?.displayName ?? item.header;
                 const fixSnippet = meta?.fixSnippet ?? item.recommendation;
@@ -842,7 +918,7 @@ export function UrlAuditorView() {
                         </div>
                         <button
                           type="button"
-                          onClick={() => handleCopy(item.header, fixSnippet)}
+                          onClick={() => void handleCopy(item.header, fixSnippet)}
                           className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-[6px] bg-surface-container dark:bg-surface-container-high border border-outline-variant text-on-surface text-[12px] font-medium hover:bg-surface-container-high hover:border-outline shadow-sm dark:shadow-none whitespace-nowrap transition-colors duration-120 cursor-pointer"
                         >
                           {isCopied ? (
@@ -863,7 +939,7 @@ export function UrlAuditorView() {
 
         {/* Mobile Stacked Cards */}
         <div className="md:hidden flex flex-col gap-2.5">
-          {result.headersAudit.map((item) => {
+          {safeHeadersAudit.map((item) => {
             const meta = HEADER_META[item.header.toLowerCase()];
             const displayName = meta?.displayName ?? item.header;
             const fixSnippet = meta?.fixSnippet ?? item.recommendation;
@@ -905,7 +981,7 @@ export function UrlAuditorView() {
                   </span>
                   <button
                     type="button"
-                    onClick={() => handleCopy(item.header, fixSnippet)}
+                    onClick={() => void handleCopy(item.header, fixSnippet)}
                     className="inline-flex items-center gap-1.5 px-3 py-1 rounded-[6px] bg-surface-container border border-outline-variant text-on-surface hover:bg-surface-container-high shadow-sm dark:shadow-none text-[12px] font-medium cursor-pointer"
                   >
                     {isCopied ? (
@@ -929,9 +1005,9 @@ export function UrlAuditorView() {
             Additional Surface Findings ({nonHeaderFindings.length})
           </h2>
           <div className="flex flex-col gap-2.5">
-            {nonHeaderFindings.map((finding) => (
+            {nonHeaderFindings.map((finding, idx) => (
               <article
-                key={finding.id}
+                key={`${finding.id}-${idx}`}
                 className="bg-surface-container border border-outline-variant rounded-[10px] p-4 shadow-sm dark:shadow-none flex flex-col gap-1.5"
               >
                 <div className="flex flex-wrap items-center gap-2">
@@ -990,7 +1066,7 @@ export function UrlAuditorView() {
 
         <footer className="pb-2">
           <p className="text-[12px] md:text-[13px] text-on-surface-variant text-center">
-            {result.disclaimers[0] ??
+            {safeDisclaimers[0] ??
               "Passive audit only. Clean results do not guarantee protection against zero-day threats or authenticated backend flaws."}
           </p>
         </footer>

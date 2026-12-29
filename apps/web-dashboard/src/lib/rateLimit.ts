@@ -1,3 +1,5 @@
+import net from "node:net";
+
 interface RateEntry {
   count: number;
   resetAt: number;
@@ -5,15 +7,52 @@ interface RateEntry {
 
 const store = new Map<string, RateEntry>();
 const WINDOW_MS = 60_000; // 1 menit
-const MAX_REQUESTS = 20;
+export const RATE_LIMIT_MAX_REQUESTS = 20;
+const MAX_STORE_ENTRIES = 5000;
+
+function extractValidIp(raw: string | null, pickLast = false): string | null {
+  if (!raw) return null;
+  const parts = raw
+    .split(",")
+    .map((p) => p.trim().replace(/^\[|\]$/g, ""))
+    .filter((p) => p.length > 0 && p.length <= 64);
+
+  if (parts.length === 0) return null;
+  const ordered = pickLast ? [...parts].reverse() : parts;
+
+  for (const candidate of ordered) {
+    if (net.isIP(candidate) !== 0) {
+      return candidate.toLowerCase();
+    }
+  }
+  return null;
+}
 
 export function getClientIp(request: Request): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    return forwarded.split(",")[0].trim();
+  // Prioritaskan header dari edge/reverse proxy tepercaya agar tidak mudah di-spoof klien
+  return (
+    extractValidIp(request.headers.get("x-vercel-forwarded-for")) ??
+    extractValidIp(request.headers.get("cf-connecting-ip")) ??
+    extractValidIp(request.headers.get("x-real-ip")) ??
+    extractValidIp(request.headers.get("x-forwarded-for"), true) ??
+    "unknown"
+  );
+}
+
+function pruneStoreIfNeeded(now: number): void {
+  if (store.size < MAX_STORE_ENTRIES) return;
+
+  for (const [k, v] of store.entries()) {
+    if (v.resetAt <= now) {
+      store.delete(k);
+    }
   }
-  const realIp = request.headers.get("x-real-ip");
-  return realIp?.trim() || "local";
+
+  while (store.size >= MAX_STORE_ENTRIES) {
+    const oldestKey = store.keys().next().value;
+    if (oldestKey === undefined) break;
+    store.delete(oldestKey);
+  }
 }
 
 export function checkRateLimit(key: string): {
@@ -25,15 +64,25 @@ export function checkRateLimit(key: string): {
   const entry = store.get(key);
 
   if (!entry || entry.resetAt <= now) {
+    store.delete(key);
+    pruneStoreIfNeeded(now);
     store.set(key, { count: 1, resetAt: now + WINDOW_MS });
-    return { allowed: true, remaining: MAX_REQUESTS - 1, retryAfterSec: 0 };
+    return { allowed: true, remaining: RATE_LIMIT_MAX_REQUESTS - 1, retryAfterSec: 0 };
   }
 
-  if (entry.count >= MAX_REQUESTS) {
+  if (entry.count >= RATE_LIMIT_MAX_REQUESTS) {
     const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
     return { allowed: false, remaining: 0, retryAfterSec };
   }
 
   entry.count += 1;
-  return { allowed: true, remaining: MAX_REQUESTS - entry.count, retryAfterSec: 0 };
+  return {
+    allowed: true,
+    remaining: RATE_LIMIT_MAX_REQUESTS - entry.count,
+    retryAfterSec: 0,
+  };
+}
+
+export function clearRateLimitStore(): void {
+  store.clear();
 }

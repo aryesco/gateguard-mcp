@@ -50,7 +50,7 @@ export function GateGuardLogo({ compact = false, showVersion = true }: GateGuard
 
         {showVersion && (
           <span className="hidden lg:inline-flex items-center px-2 py-0.5 rounded-full bg-surface-container-high dark:bg-surface-container border border-outline-variant text-on-surface-variant font-mono text-[12px] leading-4 whitespace-nowrap">
-            v1.0 • 0-Cost
+            {"v1.0 \u2022 0-Cost"}
           </span>
         )}
       </div>

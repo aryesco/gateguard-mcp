@@ -1,7 +1,6 @@
 "use client";
-import { usePersistedState } from "./DashboardStateProvider";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -11,6 +10,7 @@ import {
   Shield,
   Terminal,
 } from "lucide-react";
+import { usePersistedState } from "./DashboardStateProvider";
 
 type ClientKey = "cursor" | "vscode" | "claude";
 type ConfigMode = "npx" | "local";
@@ -32,7 +32,7 @@ const CLIENT_CONFIGS: Record<ClientKey, ClientConfig> = {
       "command": "npx",
       "args": ["-y", "@gateguard/mcp-server", "--stdio"],
       "env": {
-        "GATEGUARD_MODE": "dry-run"
+        "GATEGUARD_ALLOWED_ROOTS": "/path/to/your-projects"
       }
     }
   }
@@ -41,9 +41,9 @@ const CLIENT_CONFIGS: Record<ClientKey, ClientConfig> = {
   "mcpServers": {
     "gateguard-mcp": {
       "command": "node",
-      "args": ["C:/Users/ACER/gateguard-mcp/apps/mcp-server/dist/index.js"],
+      "args": ["/path/to/gateguard-mcp/apps/mcp-server/dist/index.js"],
       "env": {
-        "GATEGUARD_MODE": "dry-run"
+        "GATEGUARD_ALLOWED_ROOTS": "/path/to/your-projects"
       }
     }
   }
@@ -57,7 +57,10 @@ const CLIENT_CONFIGS: Record<ClientKey, ClientConfig> = {
     "gateguard-mcp": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "@gateguard/mcp-server", "--stdio"]
+      "args": ["-y", "@gateguard/mcp-server", "--stdio"],
+      "env": {
+        "GATEGUARD_ALLOWED_ROOTS": "/path/to/your-projects"
+      }
     }
   }
 }`,
@@ -66,7 +69,10 @@ const CLIENT_CONFIGS: Record<ClientKey, ClientConfig> = {
     "gateguard-mcp": {
       "type": "stdio",
       "command": "node",
-      "args": ["C:/Users/ACER/gateguard-mcp/apps/mcp-server/dist/index.js"]
+      "args": ["/path/to/gateguard-mcp/apps/mcp-server/dist/index.js"],
+      "env": {
+        "GATEGUARD_ALLOWED_ROOTS": "/path/to/your-projects"
+      }
     }
   }
 }`,
@@ -80,7 +86,7 @@ const CLIENT_CONFIGS: Record<ClientKey, ClientConfig> = {
       "command": "npx",
       "args": ["-y", "@gateguard/mcp-server", "--stdio"],
       "env": {
-        "GATEGUARD_MODE": "dry-run"
+        "GATEGUARD_ALLOWED_ROOTS": "/path/to/your-projects"
       }
     }
   }
@@ -89,9 +95,9 @@ const CLIENT_CONFIGS: Record<ClientKey, ClientConfig> = {
   "mcpServers": {
     "gateguard-mcp": {
       "command": "node",
-      "args": ["C:/Users/ACER/gateguard-mcp/apps/mcp-server/dist/index.js"],
+      "args": ["/path/to/gateguard-mcp/apps/mcp-server/dist/index.js"],
       "env": {
-        "GATEGUARD_MODE": "dry-run"
+        "GATEGUARD_ALLOWED_ROOTS": "/path/to/your-projects"
       }
     }
   }
@@ -144,27 +150,56 @@ export function McpSetupView() {
   const [configMode, setConfigMode] = usePersistedState<ConfigMode>("mcpSetup.configMode", "npx");
   const [copiedJson, setCopiedJson] = useState(false);
   const [copiedPromptIdx, setCopiedPromptIdx] = useState<number | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const jsonTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const promptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const currentConfig = CLIENT_CONFIGS[activeClient];
-  const jsonContent =
-    configMode === "npx" ? currentConfig.npxJson : currentConfig.localJson;
+  useEffect(() => {
+    return () => {
+      if (jsonTimerRef.current) clearTimeout(jsonTimerRef.current);
+      if (promptTimerRef.current) clearTimeout(promptTimerRef.current);
+    };
+  }, []);
 
-  const handleCopyJson = () => {
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(jsonContent).catch(() => {});
+  const safeClient: ClientKey = Object.prototype.hasOwnProperty.call(CLIENT_CONFIGS, activeClient)
+    ? activeClient
+    : "cursor";
+  const safeMode: ConfigMode = configMode === "local" ? "local" : "npx";
+  const currentConfig = CLIENT_CONFIGS[safeClient];
+  const jsonContent = safeMode === "npx" ? currentConfig.npxJson : currentConfig.localJson;
+
+  const handleCopyJson = async () => {
+    setCopyError(null);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        setCopyError("Clipboard API is unavailable in this browser context.");
+        return;
+      }
+      await navigator.clipboard.writeText(jsonContent);
+      setCopiedJson(true);
+      if (jsonTimerRef.current) clearTimeout(jsonTimerRef.current);
+      jsonTimerRef.current = setTimeout(() => setCopiedJson(false), 1500);
+    } catch {
+      setCopyError("Failed to copy JSON configuration to clipboard.");
     }
-    setCopiedJson(true);
-    setTimeout(() => setCopiedJson(false), 1500);
   };
 
-  const handleCopyPrompt = (idx: number, text: string) => {
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(text).catch(() => {});
+  const handleCopyPrompt = async (idx: number, text: string) => {
+    setCopyError(null);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        setCopyError("Clipboard API is unavailable in this browser context.");
+        return;
+      }
+      await navigator.clipboard.writeText(text);
+      setCopiedPromptIdx(idx);
+      if (promptTimerRef.current) clearTimeout(promptTimerRef.current);
+      promptTimerRef.current = setTimeout(() => {
+        setCopiedPromptIdx((prev) => (prev === idx ? null : prev));
+      }, 1500);
+    } catch {
+      setCopyError("Failed to copy prompt to clipboard.");
     }
-    setCopiedPromptIdx(idx);
-    setTimeout(() => {
-      setCopiedPromptIdx((prev) => (prev === idx ? null : prev));
-    }, 1500);
   };
 
   return (
@@ -245,7 +280,7 @@ export function McpSetupView() {
                 aria-label="IDE client"
               >
                 {(Object.keys(CLIENT_CONFIGS) as ClientKey[]).map((key) => {
-                  const selected = activeClient === key;
+                  const selected = safeClient === key;
                   return (
                     <button
                       key={key}
@@ -278,7 +313,7 @@ export function McpSetupView() {
                   type="button"
                   onClick={() => setConfigMode("npx")}
                   className={`px-2.5 py-0.5 rounded-[4px] font-mono text-[11px] transition-colors duration-120 cursor-pointer ${
-                    configMode === "npx"
+                    safeMode === "npx"
                       ? "bg-surface-container dark:bg-surface-container-high text-on-surface shadow-sm dark:shadow-none"
                       : "text-on-surface-variant hover:text-on-surface"
                   }`}
@@ -289,7 +324,7 @@ export function McpSetupView() {
                   type="button"
                   onClick={() => setConfigMode("local")}
                   className={`px-2.5 py-0.5 rounded-[4px] font-mono text-[11px] transition-colors duration-120 cursor-pointer ${
-                    configMode === "local"
+                    safeMode === "local"
                       ? "bg-surface-container dark:bg-surface-container-high text-on-surface shadow-sm dark:shadow-none"
                       : "text-on-surface-variant hover:text-on-surface"
                   }`}
@@ -299,6 +334,12 @@ export function McpSetupView() {
               </div>
             </div>
 
+            {copyError && (
+              <p role="alert" className="text-[12px] text-on-error-container bg-error-container border border-outline-variant rounded-[6px] px-3 py-2">
+                {copyError}
+              </p>
+            )}
+
             {/* JSON Code Block */}
             <div className="bg-surface-container-high dark:bg-surface border border-outline-variant rounded-[10px] overflow-hidden">
               <div className="px-4 py-2 border-b border-outline-variant bg-surface-container dark:bg-surface-container-high flex items-center justify-between gap-3">
@@ -307,7 +348,7 @@ export function McpSetupView() {
                 </span>
                 <button
                   type="button"
-                  onClick={handleCopyJson}
+                  onClick={() => void handleCopyJson()}
                   className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-[6px] bg-surface-container border border-outline-variant text-on-surface text-[12px] font-medium hover:bg-surface-container-high hover:border-outline shadow-sm dark:shadow-none whitespace-nowrap transition-colors duration-120 cursor-pointer"
                 >
                   {copiedJson ? (
@@ -323,6 +364,15 @@ export function McpSetupView() {
               </pre>
             </div>
 
+            <p className="text-[12px] text-on-surface-variant">
+              Replace the path values with your local directory.{" "}
+              <code className="font-mono text-on-surface">GATEGUARD_ALLOWED_ROOTS</code>{" "}
+              is optional and restricts local file tools to allowed directories (separate multiple paths with{" "}
+              <code className="font-mono">;</code> on Windows or{" "}
+              <code className="font-mono">:</code> on macOS/Linux). Patching defaults to{" "}
+              <code className="font-mono">dry_run: true</code>.
+            </p>
+
             {/* Try These Prompts */}
             <div className="flex flex-col gap-3 pt-1">
               <h2 className="text-[12px] font-medium text-on-surface-variant">
@@ -335,7 +385,7 @@ export function McpSetupView() {
                     <button
                       key={prompt}
                       type="button"
-                      onClick={() => handleCopyPrompt(idx, prompt)}
+                      onClick={() => void handleCopyPrompt(idx, prompt)}
                       className="text-left bg-surface-container-high border border-outline-variant hover:border-primary rounded-[6px] px-3 py-2.5 flex items-center justify-between gap-3 transition-colors duration-120 cursor-pointer"
                     >
                       <span className="font-mono text-[12px] text-on-surface">
@@ -397,12 +447,12 @@ export function McpSetupView() {
               </div>
             </div>
 
-            {/* Group 2: Guided Actions — Requires User Approval */}
+            {/* Group 2: Guided Actions - Requires User Approval */}
             <div className="flex flex-col gap-3">
               <div className="flex items-center gap-2">
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-warning-container border border-outline-variant dark:border-transparent text-on-warning-container text-[12px] font-medium">
                   <Shield size={12} aria-hidden="true" />
-                  <span>Guided Actions — Requires User Approval</span>
+                  <span>{"Guided Actions \u2014 Requires User Approval"}</span>
                 </span>
               </div>
 

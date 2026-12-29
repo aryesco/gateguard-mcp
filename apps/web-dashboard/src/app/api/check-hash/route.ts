@@ -1,38 +1,52 @@
-import { NextResponse } from "next/server";
 import { z } from "zod";
 import { checkFileHash } from "@gateguard/core";
-import { checkRateLimit, getClientIp } from "@/lib/rateLimit";
+import { apiJson, readJsonBodySafe, sanitizePublicErrorMessage } from "@/lib/apiUtils";
+import { checkRateLimit, getClientIp, RATE_LIMIT_MAX_REQUESTS } from "@/lib/rateLimit";
 
 export const runtime = "nodejs";
+
+const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/i;
 
 const CheckHashRequestSchema = z.object({
   sha256: z
     .string()
     .trim()
-    .regex(/^[a-f0-9]{64}$/i, "Format SHA-256 harus 64 karakter heksadesimal."),
-  expectedSha256: z.string().trim().optional(),
+    .regex(SHA256_HEX_REGEX, "Format SHA-256 harus 64 karakter heksadesimal."),
+  expectedSha256: z
+    .string()
+    .trim()
+    .refine(
+      (val) => val.length === 0 || SHA256_HEX_REGEX.test(val),
+      "Format Expected SHA-256 harus 64 karakter heksadesimal."
+    )
+    .optional(),
 });
 
 export async function POST(request: Request) {
   const ip = getClientIp(request);
   const limit = checkRateLimit(`check-hash:${ip}`);
   if (!limit.allowed) {
-    return NextResponse.json(
+    return apiJson(
       { error: `Terlalu banyak permintaan. Coba lagi dalam ${limit.retryAfterSec} detik.` },
-      { status: 429, headers: { "Retry-After": String(limit.retryAfterSec) } }
+      {
+        status: 429,
+        headers: {
+          "Retry-After": String(limit.retryAfterSec),
+          "X-RateLimit-Limit": String(RATE_LIMIT_MAX_REQUESTS),
+          "X-RateLimit-Remaining": "0",
+        },
+      }
     );
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Body JSON tidak valid." }, { status: 400 });
+  const bodyResult = await readJsonBodySafe(request);
+  if (!bodyResult.ok) {
+    return bodyResult.response;
   }
 
-  const parsed = CheckHashRequestSchema.safeParse(body);
+  const parsed = CheckHashRequestSchema.safeParse(bodyResult.data);
   if (!parsed.success) {
-    return NextResponse.json(
+    return apiJson(
       { error: parsed.error.issues[0]?.message ?? "Input SHA-256 tidak valid." },
       { status: 400 }
     );
@@ -49,10 +63,25 @@ export async function POST(request: Request) {
       expectedSha256: expected,
     });
 
-    return NextResponse.json(result);
+    return apiJson(result, {
+      headers: {
+        "X-RateLimit-Limit": String(RATE_LIMIT_MAX_REQUESTS),
+        "X-RateLimit-Remaining": String(limit.remaining),
+      },
+    });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Gagal memeriksa hash file.";
-    const isClientError = /SHA-256 tidak valid/i.test(message);
-    return NextResponse.json({ error: message }, { status: isClientError ? 400 : 502 });
+    const rawMsg = err instanceof Error ? err.message : "";
+    const isClientError = /SHA-256 tidak valid/i.test(rawMsg);
+    if (isClientError) {
+      return apiJson(
+        { error: sanitizePublicErrorMessage(err, "Format SHA-256 tidak valid.") },
+        { status: 400 }
+      );
+    }
+
+    return apiJson(
+      { error: "Gagal memeriksa hash ke layanan threat intelligence. Silakan coba lagi." },
+      { status: 502 }
+    );
   }
 }
