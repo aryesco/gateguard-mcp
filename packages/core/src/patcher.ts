@@ -3,9 +3,16 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { assertWithinWorkspace } from "./guards.js";
+import { LocalFsWorkspace } from "./localWorkspace.js";
+import {
+  normalizeWorkspacePath,
+  utf8ByteLength,
+  type WorkspaceProvider,
+} from "./workspace.js";
 
 export interface ApplyPatchInput {
-  projectPath: string;
+  projectPath?: string;
+  workspace?: WorkspaceProvider;
   filePath: string;
   originalSnippet: string;
   patchedSnippet: string;
@@ -151,27 +158,105 @@ function findAllOccurrences(haystack: string, needle: string): number[] {
 export async function applySecurityPatch(
   input: ApplyPatchInput
 ): Promise<ApplyPatchResult> {
-  const resolvedRoot = path.resolve(input.projectPath);
-  const absTarget = assertWithinWorkspace(resolvedRoot, input.filePath);
-  assertNotProtectedRepoPath(resolvedRoot, absTarget);
+  const workspace: WorkspaceProvider = input.workspace
+    ? input.workspace
+    : input.projectPath
+      ? new LocalFsWorkspace(input.projectPath)
+      : (() => {
+          throw new Error("Akses ditolak: projectPath atau workspace wajib disediakan.");
+        })();
 
-  const relFile = path.relative(resolvedRoot, absTarget).replace(/\\/g, "/");
+  const isLocal = workspace instanceof LocalFsWorkspace;
   const dryRun = input.dryRun ?? true;
 
+  let resolvedRoot = "";
+  let absTarget = "";
+  let relFile: string;
   let rawContent: string;
-  try {
-    const stat = await fs.stat(absTarget);
-    if (!stat.isFile()) {
+
+  if (isLocal) {
+    resolvedRoot = workspace.rootPath;
+    absTarget = assertWithinWorkspace(resolvedRoot, input.filePath);
+    assertNotProtectedRepoPath(resolvedRoot, absTarget);
+    relFile = path.relative(resolvedRoot, absTarget).replace(/\\/g, "/");
+
+    try {
+      const stat = await fs.stat(/* turbopackIgnore: true */ absTarget);
+      if (!stat.isFile()) {
+        return {
+          status: "rejected",
+          filePath: relFile,
+          unifiedDiff: "",
+          backupCreated: false,
+          reason: `Target "${relFile}" bukan file reguler.`,
+          nextStep: "Pilih file teks reguler di dalam workspace.",
+        };
+      }
+      if (stat.size > MAX_PATCH_FILE_BYTES) {
+        return {
+          status: "rejected",
+          filePath: relFile,
+          unifiedDiff: "",
+          backupCreated: false,
+          reason: `Ukuran file "${relFile}" melebihi batas aman 5 MB.`,
+          nextStep: "Lakukan perbaikan manual untuk file berukuran besar.",
+        };
+      }
+      const buffer = await fs.readFile(/* turbopackIgnore: true */ absTarget);
+      if (buffer.includes(0)) {
+        return {
+          status: "rejected",
+          filePath: relFile,
+          unifiedDiff: "",
+          backupCreated: false,
+          reason: `File "${relFile}" terdeteksi sebagai file biner dan tidak dapat dipatch.`,
+          nextStep: "Pilih file kode sumber berbasis teks UTF-8.",
+        };
+      }
+      rawContent = buffer.toString("utf8");
+    } catch {
       return {
         status: "rejected",
         filePath: relFile,
         unifiedDiff: "",
         backupCreated: false,
-        reason: `Target "${relFile}" bukan file reguler.`,
-        nextStep: "Pilih file teks reguler di dalam workspace.",
+        reason: `File "${relFile}" tidak ditemukan atau tidak dapat dibaca.`,
+        nextStep: "Periksa kembali path file relatif terhadap projectPath.",
       };
     }
-    if (stat.size > MAX_PATCH_FILE_BYTES) {
+  } else {
+    relFile = normalizeWorkspacePath(input.filePath);
+    if (hasProtectedSegment(relFile)) {
+      throw new Error(
+        `Akses ditolak: modifikasi file di direktori internal "${relFile}" tidak diizinkan.`
+      );
+    }
+
+    if (!(await workspace.exists(relFile))) {
+      return {
+        status: "rejected",
+        filePath: relFile,
+        unifiedDiff: "",
+        backupCreated: false,
+        reason: `File "${relFile}" tidak ditemukan atau tidak dapat dibaca.`,
+        nextStep: "Periksa kembali path file relatif terhadap workspace.",
+      };
+    }
+
+    try {
+      rawContent = await workspace.readFile(relFile);
+    } catch {
+      return {
+        status: "rejected",
+        filePath: relFile,
+        unifiedDiff: "",
+        backupCreated: false,
+        reason: `File "${relFile}" tidak ditemukan atau tidak dapat dibaca.`,
+        nextStep: "Periksa kembali path file relatif terhadap workspace.",
+      };
+    }
+
+    if (utf8ByteLength(rawContent) > MAX_PATCH_FILE_BYTES) {
       return {
         status: "rejected",
         filePath: relFile,
@@ -181,8 +266,8 @@ export async function applySecurityPatch(
         nextStep: "Lakukan perbaikan manual untuk file berukuran besar.",
       };
     }
-    const buffer = await fs.readFile(absTarget);
-    if (buffer.includes(0)) {
+
+    if (rawContent.includes("\0")) {
       return {
         status: "rejected",
         filePath: relFile,
@@ -192,16 +277,6 @@ export async function applySecurityPatch(
         nextStep: "Pilih file kode sumber berbasis teks UTF-8.",
       };
     }
-    rawContent = buffer.toString("utf8");
-  } catch {
-    return {
-      status: "rejected",
-      filePath: relFile,
-      unifiedDiff: "",
-      backupCreated: false,
-      reason: `File "${relFile}" tidak ditemukan atau tidak dapat dibaca.`,
-      nextStep: "Periksa kembali path file relatif terhadap projectPath.",
-    };
   }
 
   const eol = rawContent.includes("\r\n") ? "\r\n" : "\n";
@@ -273,23 +348,35 @@ export async function applySecurityPatch(
     };
   }
 
-  const safeBackupName = relFile.replace(/[^A-Za-z0-9._-]/g, "_");
-  const uniqueSuffix = crypto.randomBytes(4).toString("hex");
-  const backupRel = `.gateguard-backups/${Date.now()}-${uniqueSuffix}-${safeBackupName}.bak`;
-  const backupAbs = assertWithinWorkspace(resolvedRoot, backupRel);
-
-  await fs.mkdir(path.dirname(backupAbs), { recursive: true });
-  await fs.writeFile(backupAbs, rawContent, "utf8");
-
   const finalContent = eol === "\r\n" ? updatedNorm.replace(/\n/g, "\r\n") : updatedNorm;
-  await fs.writeFile(absTarget, finalContent, "utf8");
+
+  if (isLocal) {
+    const safeBackupName = relFile.replace(/[^A-Za-z0-9._-]/g, "_");
+    const uniqueSuffix = crypto.randomBytes(4).toString("hex");
+    const backupRel = `.gateguard-backups/${Date.now()}-${uniqueSuffix}-${safeBackupName}.bak`;
+    const backupAbs = assertWithinWorkspace(resolvedRoot, backupRel);
+
+    await fs.mkdir(path.dirname(backupAbs), { recursive: true });
+    await fs.writeFile(backupAbs, rawContent, "utf8");
+    await fs.writeFile(absTarget, finalContent, "utf8");
+
+    return {
+      status: "applied",
+      filePath: relFile,
+      unifiedDiff,
+      backupCreated: true,
+      backupPath: backupRel,
+      nextStep: `Tambalan berhasil diterapkan ke "${relFile}". Segera panggil scan_code_vulnerabilities dan/atau scan_repo_secrets dengan target_files: ["${relFile}"] untuk verifikasi ulang.`,
+    };
+  }
+
+  await workspace.writeFile(relFile, finalContent);
 
   return {
     status: "applied",
     filePath: relFile,
     unifiedDiff,
-    backupCreated: true,
-    backupPath: backupRel,
+    backupCreated: false,
     nextStep: `Tambalan berhasil diterapkan ke "${relFile}". Segera panggil scan_code_vulnerabilities dan/atau scan_repo_secrets dengan target_files: ["${relFile}"] untuk verifikasi ulang.`,
   };
 }

@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import type { ReactNode } from "react";
+import { AiSettingsProvider } from "@/components/AiSettingsProvider";
 import { AppShell } from "@/components/AppShell";
 import { DashboardStateProvider } from "@/components/DashboardStateProvider";
 import { ThemeProvider } from "@/components/ThemeProvider";
@@ -19,25 +20,11 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "GateGuard MCP \u2014 Pre-Release Security Auditor & Fixer",
+  title: "GateGuard — AI Security Workbench & Pre-Release Auditor",
   description:
-    "Passive URL security auditor, client-side SHA-256 file hash checker, and Local MCP security report visualizer.",
+    "BYOK AI security workbench with Monaco Editor, passive URL auditor, SHA-256 threat checker, and Local MCP report visualizer.",
 };
 
-const themeInitScript = `
-(function () {
-  try {
-    var saved = localStorage.getItem('gateguard-theme');
-    if (saved === 'light') {
-      document.documentElement.classList.remove('dark');
-    } else {
-      document.documentElement.classList.add('dark');
-    }
-  } catch (e) {
-    document.documentElement.classList.add('dark');
-  }
-})();
-`;
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
@@ -47,12 +34,14 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       suppressHydrationWarning
     >
       <head>
-        <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
+        <script src="/theme-init.js" />
       </head>
       <body className="font-sans antialiased selection:bg-primary-container selection:text-on-primary-container">
         <ThemeProvider>
           <DashboardStateProvider>
-            <AppShell>{children}</AppShell>
+            <AiSettingsProvider>
+              <AppShell>{children}</AppShell>
+            </AiSettingsProvider>
           </DashboardStateProvider>
         </ThemeProvider>
       </body>

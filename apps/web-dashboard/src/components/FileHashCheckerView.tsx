@@ -15,6 +15,7 @@ import {
   Upload,
   XCircle,
 } from "lucide-react";
+import { ThreatAiInsightsSection } from "./AiInsightsPanel";
 import { usePersistedState } from "./DashboardStateProvider";
 
 interface SourceCheckResult {
@@ -629,6 +630,8 @@ export function FileHashCheckerView() {
             </p>
           </div>
         </article>
+
+        <ThreatAiInsightsSection report={result as unknown as Record<string, unknown> & { sha256?: string }} />
       </section>
     </div>
   );

@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import { UrlAiInsightsSection, type ClientUrlSurfaceSummary } from "./AiInsightsPanel";
 import { usePersistedState } from "./DashboardStateProvider";
 
 type Severity = "critical" | "high" | "medium" | "low" | "info";
@@ -75,6 +76,7 @@ interface UrlAuditResponse {
     disclaimer: string;
   } | null;
   findings: Finding[];
+  surface?: ClientUrlSurfaceSummary;
   disclaimers: string[];
   cached: boolean;
   auditedAt: string;
@@ -1034,6 +1036,9 @@ export function UrlAuditorView() {
           </div>
         </section>
       )}
+
+      {/* Passive Surface & AI Risk Analysis */}
+      <UrlAiInsightsSection audit={result as unknown as Record<string, unknown> & { finalUrl?: string; surface?: ClientUrlSurfaceSummary }} />
 
       {/* Bottom Callout & Honest Disclaimer */}
       <section className="flex flex-col gap-4" aria-label="Local MCP remediation">

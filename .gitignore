@@ -24,3 +24,8 @@ baseline-report.json
 .DS_Store
 Thumbs.db
 .vercel/
+# Self-hosted Monaco assets (disinkronkan saat dev/build)
+apps/web-dashboard/public/vs/
+
+# Output laporan SARIF lokal
+gateguard.sarif

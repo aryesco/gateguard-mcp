@@ -1,7 +1,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { assertWithinWorkspace, maskSecret } from "./guards.js";
+import { LocalFsWorkspace, resolveWorkspace } from "./localWorkspace.js";
 import type { Finding, Severity } from "./schema.js";
+import {
+  normalizeWorkspacePath,
+  utf8ByteLength,
+  type WorkspaceProvider,
+} from "./workspace.js";
 
 export interface SecretScanOptions {
   includeIgnored?: boolean;
@@ -281,6 +287,10 @@ function isLikelyPlaceholder(value: string): boolean {
 }
 
 function shouldScanFile(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, "/").toLowerCase();
+  if (normalized.includes("/public/vs/") || normalized.startsWith("public/vs/")) {
+    return false;
+  }
   const base = path.basename(filePath).toLowerCase();
   if (base === ".env" || base.startsWith(".env.")) {
     return !base.endsWith(".example") && !base.endsWith(".sample");
@@ -393,26 +403,159 @@ function maskAllSecretsInLine(line: string, isEnvFile: boolean, extraRaw?: strin
   return sanitized.length > 160 ? `${sanitized.slice(0, 157)}...` : sanitized;
 }
 
+interface ScannableWorkspaceFile {
+  relFile: string;
+  readContent: () => Promise<string | null>;
+}
+
+async function readWorkspaceTextSafe(
+  workspace: WorkspaceProvider,
+  relPath: string,
+  maxBytes: number
+): Promise<string | null> {
+  try {
+    const content = await workspace.readFile(relPath);
+    if (content.includes("\0") || utf8ByteLength(content) > maxBytes) {
+      return null;
+    }
+    return content;
+  } catch {
+    return null;
+  }
+}
+
+async function collectWorkspaceFiles(
+  workspace: WorkspaceProvider,
+  includeIgnored: boolean,
+  targetFiles: string[] | undefined,
+  maxFiles: number,
+  maxBytes: number
+): Promise<ScannableWorkspaceFile[]> {
+  if (workspace instanceof LocalFsWorkspace) {
+    const absFiles = await collectFiles(
+      workspace.rootPath,
+      includeIgnored,
+      targetFiles,
+      maxFiles
+    );
+    return absFiles.map((absFile) => ({
+      relFile: path.relative(workspace.rootPath, absFile).replace(/\\/g, "/"),
+      readContent: () => readTextFileSafe(absFile, maxBytes),
+    }));
+  }
+
+  if (targetFiles && targetFiles.length > 0) {
+    const results: ScannableWorkspaceFile[] = [];
+    for (const target of targetFiles) {
+      if (results.length >= maxFiles) break;
+      const relFile = normalizeWorkspacePath(target);
+      if (await workspace.exists(relFile)) {
+        results.push({
+          relFile,
+          readContent: () => readWorkspaceTextSafe(workspace, relFile, maxBytes),
+        });
+      }
+    }
+    return results;
+  }
+
+  const ignoreDirs = includeIgnored ? new Set([".git"]) : DEFAULT_IGNORED_DIRS;
+  const entries = await workspace.listFiles({
+    ignoreDirs,
+    maxFileSizeBytes: maxBytes,
+  });
+
+  const results: ScannableWorkspaceFile[] = [];
+  for (const entry of entries) {
+    if (results.length >= maxFiles) break;
+    if (!shouldScanFile(entry.path)) continue;
+    results.push({
+      relFile: entry.path,
+      readContent: () => readWorkspaceTextSafe(workspace, entry.path, maxBytes),
+    });
+  }
+  return results;
+}
+
+const CODE_SYNTAX_ONLY_SAST_RULES = new Set([
+  "SAST_XSS_UNSAFE_HTML",
+  "SAST_DYNAMIC_CODE_EXECUTION",
+  "SAST_INSECURE_COOKIE",
+]);
+
+function stripQuotedStringsAndInlineComments(line: string): string {
+  let out = "";
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    const next = line[i + 1];
+
+    if (quote) {
+      if (ch === "\\" && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        out += quote;
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      break;
+    }
+
+    if (ch === "/" && next === "*") {
+      const endIdx = line.indexOf("*/", i + 2);
+      if (endIdx === -1) {
+        break;
+      }
+      i = endIdx + 1;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+
+    out += ch;
+  }
+
+  return out;
+}
+
 export async function scanRepoSecrets(
-  projectPath: string,
+  projectPathOrWorkspace: string | WorkspaceProvider,
   options: SecretScanOptions = {}
 ): Promise<SecretScanResult> {
-  const resolvedRoot = path.resolve(projectPath);
+  const workspace = resolveWorkspace(projectPathOrWorkspace);
+  const projectLabel =
+    workspace instanceof LocalFsWorkspace ? workspace.rootPath : workspace.rootLabel;
   const maxBytes = options.maxFileSizeBytes ?? DEFAULT_MAX_FILE_SIZE;
   const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
-  const files = await collectFiles(resolvedRoot, options.includeIgnored ?? false, options.targetFiles, maxFiles);
+  const files = await collectWorkspaceFiles(
+    workspace,
+    options.includeIgnored ?? false,
+    options.targetFiles,
+    maxFiles,
+    maxBytes
+  );
 
   const findings: Finding[] = [];
   let scannedFilesCount = 0;
 
-  for (const absFile of files) {
-    const content = await readTextFileSafe(absFile, maxBytes);
+  for (const file of files) {
+    const content = await file.readContent();
     if (content === null) continue;
     scannedFilesCount += 1;
 
-    const relFile = path.relative(resolvedRoot, absFile).replace(/\\/g, "/");
+    const relFile = file.relFile;
     const inTestFile = isTestOrMockPath(relFile);
-    const isEnv = isDotEnvFile(absFile);
+    const isEnv = isDotEnvFile(relFile);
     const lines = content.split(/\r?\n/);
 
     for (let idx = 0; idx < lines.length; idx += 1) {
@@ -473,33 +616,41 @@ export async function scanRepoSecrets(
   }
 
   return {
-    projectPath: resolvedRoot,
+    projectPath: projectLabel,
     scannedFilesCount,
     findings,
   };
 }
 
 export async function scanCodeVulnerabilities(
-  projectPath: string,
+  projectPathOrWorkspace: string | WorkspaceProvider,
   options: CodeScanOptions = {}
 ): Promise<CodeScanResult> {
-  const resolvedRoot = path.resolve(projectPath);
+  const workspace = resolveWorkspace(projectPathOrWorkspace);
+  const projectLabel =
+    workspace instanceof LocalFsWorkspace ? workspace.rootPath : workspace.rootLabel;
   const maxBytes = options.maxFileSizeBytes ?? DEFAULT_MAX_FILE_SIZE;
   const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
-  const files = await collectFiles(resolvedRoot, false, options.targetFiles, maxFiles);
+  const files = await collectWorkspaceFiles(
+    workspace,
+    false,
+    options.targetFiles,
+    maxFiles,
+    maxBytes
+  );
 
   const findings: Finding[] = [];
   let scannedFilesCount = 0;
 
-  for (const absFile of files) {
-    const ext = path.extname(absFile).toLowerCase();
+  for (const file of files) {
+    const ext = path.extname(file.relFile).toLowerCase();
     if (!CODE_ONLY_EXTENSIONS.has(ext)) continue;
 
-    const content = await readTextFileSafe(absFile, maxBytes);
+    const content = await file.readContent();
     if (content === null) continue;
     scannedFilesCount += 1;
 
-    const relFile = path.relative(resolvedRoot, absFile).replace(/\\/g, "/");
+    const relFile = file.relFile;
     const inTestFile = isTestOrMockPath(relFile);
     const lines = content.split(/\r?\n/);
 
@@ -508,13 +659,27 @@ export async function scanCodeVulnerabilities(
       if (!line || line.length > MAX_LINE_LENGTH_FOR_REGEX) continue;
 
       const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("#") || trimmed.startsWith("*")) {
+      if (
+        !trimmed ||
+        trimmed.startsWith("//") ||
+        trimmed.startsWith("#") ||
+        trimmed.startsWith("*") ||
+        trimmed.startsWith("/*") ||
+        /^regex\s*:\s*\//.test(trimmed)
+      ) {
         continue;
       }
 
+      const codeOnlyLine =
+        ext !== ".html" ? stripQuotedStringsAndInlineComments(line) : line;
+
       const lineNum = idx + 1;
       for (const rule of SAST_RULES) {
-        if (rule.regex.test(line)) {
+        const lineToTest = CODE_SYNTAX_ONLY_SAST_RULES.has(rule.ruleId)
+          ? codeOnlyLine
+          : line;
+
+        if (rule.regex.test(lineToTest)) {
           const effectiveSeverity: Severity = inTestFile ? "low" : rule.severity;
           const snippet = maskAllSecretsInLine(line, false);
 
@@ -541,7 +706,7 @@ export async function scanCodeVulnerabilities(
   }
 
   return {
-    projectPath: resolvedRoot,
+    projectPath: projectLabel,
     scannedFilesCount,
     findings,
   };

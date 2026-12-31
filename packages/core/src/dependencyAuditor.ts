@@ -1,8 +1,14 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { assertWithinWorkspace } from "./guards.js";
+import { LocalFsWorkspace, resolveWorkspace } from "./localWorkspace.js";
 import type { Finding, Severity } from "./schema.js";
 import type { FetchLike } from "./urlAuditor.js";
+import {
+  normalizeWorkspacePath,
+  utf8ByteLength,
+  type WorkspaceProvider,
+} from "./workspace.js";
 
 export type SupportedEcosystem = "npm" | "pypi" | "crates";
 export type EcosystemOption = SupportedEcosystem | "auto";
@@ -84,13 +90,41 @@ const SEVERITY_RANK: Record<Severity, number> = {
 };
 
 async function readManifestSafe(
-  projectRoot: string,
+  workspace: WorkspaceProvider,
   relativeName: string,
   warnings: string[]
 ): Promise<string | null> {
-  let absPath: string;
+  if (workspace instanceof LocalFsWorkspace) {
+    let absPath: string;
+    try {
+      absPath = assertWithinWorkspace(workspace.rootPath, relativeName);
+    } catch (err) {
+      warnings.push(
+        `File manifes "${relativeName}" dilewati karena alasan keamanan: ${err instanceof Error ? err.message : "di luar workspace"}`
+      );
+      return null;
+    }
+
+    try {
+      const stat = await fs.stat(absPath);
+      if (!stat.isFile()) return null;
+      if (stat.size > MAX_MANIFEST_BYTES) {
+        warnings.push(`File manifes "${relativeName}" dilewati karena melebihi batas ukuran 20 MB.`);
+        return null;
+      }
+      return await fs.readFile(absPath, "utf8");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "ENOENT") {
+        warnings.push(`Gagal membaca file manifes "${relativeName}".`);
+      }
+      return null;
+    }
+  }
+
+  let normalized: string;
   try {
-    absPath = assertWithinWorkspace(projectRoot, relativeName);
+    normalized = normalizeWorkspacePath(relativeName);
   } catch (err) {
     warnings.push(
       `File manifes "${relativeName}" dilewati karena alasan keamanan: ${err instanceof Error ? err.message : "di luar workspace"}`
@@ -98,19 +132,19 @@ async function readManifestSafe(
     return null;
   }
 
+  if (!(await workspace.exists(normalized))) {
+    return null;
+  }
+
   try {
-    const stat = await fs.stat(absPath);
-    if (!stat.isFile()) return null;
-    if (stat.size > MAX_MANIFEST_BYTES) {
+    const content = await workspace.readFile(normalized);
+    if (utf8ByteLength(content) > MAX_MANIFEST_BYTES) {
       warnings.push(`File manifes "${relativeName}" dilewati karena melebihi batas ukuran 20 MB.`);
       return null;
     }
-    return await fs.readFile(absPath, "utf8");
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== "ENOENT") {
-      warnings.push(`Gagal membaca file manifes "${relativeName}".`);
-    }
+    return content;
+  } catch {
+    warnings.push(`Gagal membaca file manifes "${relativeName}".`);
     return null;
   }
 }
@@ -179,7 +213,7 @@ function collectLockV1Deps(
 }
 
 async function parseNpmManifests(
-  projectRoot: string,
+  projectRoot: WorkspaceProvider,
   warnings: string[]
 ): Promise<{ manifests: string[]; packages: ParsedPackage[] }> {
   const manifests: string[] = [];
@@ -253,7 +287,7 @@ async function parseNpmManifests(
 }
 
 async function parsePyPiManifests(
-  projectRoot: string,
+  projectRoot: WorkspaceProvider,
   warnings: string[]
 ): Promise<{ manifests: string[]; packages: ParsedPackage[] }> {
   const manifests: string[] = [];
@@ -290,7 +324,7 @@ async function parsePyPiManifests(
 }
 
 async function parseCratesManifests(
-  projectRoot: string,
+  projectRoot: WorkspaceProvider,
   warnings: string[]
 ): Promise<{ manifests: string[]; packages: ParsedPackage[] }> {
   const manifests: string[] = [];
@@ -551,10 +585,12 @@ async function runWithConcurrency<T>(
 }
 
 export async function auditDependencies(
-  projectPath: string,
+  projectPathOrWorkspace: string | WorkspaceProvider,
   options: DependencyAuditOptions = {}
 ): Promise<DependencyAuditResult> {
-  const resolvedRoot = path.resolve(projectPath);
+  const workspace = resolveWorkspace(projectPathOrWorkspace);
+  const projectLabel =
+    workspace instanceof LocalFsWorkspace ? workspace.rootPath : workspace.rootLabel;
   const ecosystem = options.ecosystem ?? "auto";
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const fetchFn = options.fetchFn ?? fetch;
@@ -564,17 +600,17 @@ export async function auditDependencies(
   const warnings: string[] = [];
 
   if (ecosystem === "auto" || ecosystem === "npm") {
-    const res = await parseNpmManifests(resolvedRoot, warnings);
+    const res = await parseNpmManifests(workspace, warnings);
     manifestFiles.push(...res.manifests);
     packages.push(...res.packages);
   }
   if (ecosystem === "auto" || ecosystem === "pypi") {
-    const res = await parsePyPiManifests(resolvedRoot, warnings);
+    const res = await parsePyPiManifests(workspace, warnings);
     manifestFiles.push(...res.manifests);
     packages.push(...res.packages);
   }
   if (ecosystem === "auto" || ecosystem === "crates") {
-    const res = await parseCratesManifests(resolvedRoot, warnings);
+    const res = await parseCratesManifests(workspace, warnings);
     manifestFiles.push(...res.manifests);
     packages.push(...res.packages);
   }
@@ -586,7 +622,7 @@ export async function auditDependencies(
       );
     }
     return {
-      projectPath: resolvedRoot,
+      projectPath: projectLabel,
       manifestFiles,
       totalPackages: 0,
       vulnerablePackages: [],
@@ -719,7 +755,7 @@ export async function auditDependencies(
   }
 
   return {
-    projectPath: resolvedRoot,
+    projectPath: projectLabel,
     manifestFiles,
     totalPackages: packages.length,
     vulnerablePackages,

@@ -14,6 +14,34 @@ export interface HeaderAuditItem {
   recommendation: string;
 }
 
+export interface CookieAuditSummary {
+  name: string;
+  httpOnly: boolean;
+  secure: boolean;
+  sameSite: "strict" | "lax" | "none" | "absent";
+}
+
+export interface ExternalScriptInfo {
+  src: string;
+  hasIntegrity: boolean;
+}
+
+export interface UrlSurfaceSummary {
+  contentType: string | null;
+  pageTitle: string | null;
+  serverHeader: string | null;
+  poweredBy: string | null;
+  detectedTechnologies: string[];
+  cookies: CookieAuditSummary[];
+  formsCount: number;
+  insecureFormActions: string[];
+  externalScripts: ExternalScriptInfo[];
+  inlineScriptsCount: number;
+  exposedApiPaths: string[];
+  htmlSampledBytes: number;
+  truncated: boolean;
+}
+
 export interface UrlAuditResult {
   inputUrl: string;
   finalUrl: string;
@@ -25,6 +53,7 @@ export interface UrlAuditResult {
   corsStatus: "restricted_or_absent" | "wildcard" | "wildcard_with_credentials";
   headersAudit: HeaderAuditItem[];
   findings: Finding[];
+  surface?: UrlSurfaceSummary;
   disclaimers: string[];
   cached: boolean;
 }
@@ -33,6 +62,8 @@ export interface UrlAuditOptions {
   timeoutMs?: number;
   maxRedirects?: number;
   checkSensitiveFiles?: boolean;
+  extractSurface?: boolean;
+  maxSurfaceBytes?: number;
   bypassCache?: boolean;
   fetchFn?: FetchLike;
   lookupFn?: DnsLookupLike;
@@ -43,6 +74,7 @@ const DEFAULT_MAX_REDIRECTS = 3;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 200;
 const MAX_PROBE_BODY_BYTES = 4096;
+const DEFAULT_MAX_SURFACE_HTML_BYTES = 128 * 1024;
 
 const urlAuditCache = new Map<string, { expiresAt: number; result: UrlAuditResult }>();
 
@@ -543,6 +575,219 @@ function setBoundedCache(key: string, result: UrlAuditResult): void {
   urlAuditCache.set(key, { expiresAt: now + CACHE_TTL_MS, result: structuredClone(result) });
 }
 
+function extractSetCookieHeaders(headers: Headers): string[] {
+  const maybeGetSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  if (typeof maybeGetSetCookie === "function") {
+    const list = maybeGetSetCookie.call(headers);
+    if (Array.isArray(list) && list.length > 0) {
+      return list;
+    }
+  }
+  const combined = headers.get("set-cookie");
+  if (!combined) return [];
+  return combined.split(/,(?=\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)/);
+}
+
+function parseCookiesMetadata(headers: Headers): CookieAuditSummary[] {
+  const rawCookies = extractSetCookieHeaders(headers);
+  const results: CookieAuditSummary[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of rawCookies) {
+    const parts = raw.split(";").map((p) => p.trim()).filter(Boolean);
+    if (parts.length === 0) continue;
+    const eqIdx = parts[0].indexOf("=");
+    if (eqIdx <= 0) continue;
+    const name = parts[0].slice(0, eqIdx).trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+
+    let httpOnly = false;
+    let secure = false;
+    let sameSite: CookieAuditSummary["sameSite"] = "absent";
+
+    for (const attr of parts.slice(1)) {
+      const lower = attr.toLowerCase();
+      if (lower === "httponly") httpOnly = true;
+      else if (lower === "secure") secure = true;
+      else if (lower.startsWith("samesite=")) {
+        const val = lower.slice("samesite=".length).trim();
+        if (val === "strict" || val === "lax" || val === "none") {
+          sameSite = val;
+        }
+      }
+    }
+
+    results.push({ name, httpOnly, secure, sameSite });
+    if (results.length >= 30) break;
+  }
+
+  return results;
+}
+
+async function readHtmlBodyBounded(
+  response: Response,
+  maxBytes: number
+): Promise<{ html: string; bytes: number; truncated: boolean }> {
+  const contentType = response.headers.get("content-type") ?? "";
+  if (!/\b(?:text\/html|application\/xhtml\+xml)\b/i.test(contentType)) {
+    await cancelBodySafely(response);
+    return { html: "", bytes: 0, truncated: false };
+  }
+
+  if (!response.body) {
+    return { html: "", bytes: 0, truncated: false };
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      if (total + value.byteLength > maxBytes) {
+        const remaining = maxBytes - total;
+        if (remaining > 0) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+        }
+        truncated = true;
+        break;
+      }
+
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } catch {
+    // Abaikan error stream parsial agar audit utama tetap selesai
+  } finally {
+    await reader.cancel().catch(() => {});
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors
+    }
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  const html = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+  return { html, bytes: total, truncated };
+}
+
+function extractUrlSurface(
+  headers: Headers,
+  finalParsed: URL,
+  html: string,
+  htmlSampledBytes: number,
+  truncated: boolean
+): UrlSurfaceSummary {
+  const contentType = headers.get("content-type")?.trim() || null;
+  const serverHeader = headers.get("server")?.trim() || null;
+  const poweredBy = headers.get("x-powered-by")?.trim() || null;
+
+  const techSet = new Set<string>();
+  if (serverHeader) techSet.add(`Server: ${serverHeader}`);
+  if (poweredBy) techSet.add(poweredBy);
+  if (headers.get("cf-ray")) techSet.add("Cloudflare");
+  if (headers.get("x-vercel-id")) techSet.add("Vercel");
+  if (headers.get("x-nextjs-cache") || headers.get("x-matched-path")) techSet.add("Next.js");
+
+  let pageTitle: string | null = null;
+  let formsCount = 0;
+  const insecureFormActions: string[] = [];
+  const externalScripts: ExternalScriptInfo[] = [];
+  let inlineScriptsCount = 0;
+  const apiPathSet = new Set<string>();
+
+  if (html) {
+    const titleMatch = html.match(/<title[^>]{0,200}>([^<]{1,200})<\/title>/i);
+    if (titleMatch?.[1]) {
+      pageTitle = titleMatch[1].replace(/\s+/g, " ").trim() || null;
+    }
+
+    const genTagMatch = html.match(/<meta[^>]{0,400}\bname\s*=\s*["']generator["'][^>]{0,400}>/i);
+    if (genTagMatch?.[0]) {
+      const contentMatch = genTagMatch[0].match(/\bcontent\s*=\s*["']([^"']{1,120})["']/i);
+      if (contentMatch?.[1]) techSet.add(contentMatch[1].trim());
+    }
+
+    if (html.includes("__NEXT_DATA__") || html.includes("/_next/static/")) techSet.add("Next.js");
+    if (html.includes("__NUXT__")) techSet.add("Nuxt");
+    if (html.includes("wp-content/") || html.includes("wp-includes/")) techSet.add("WordPress");
+    if (html.includes("ng-version=")) techSet.add("Angular");
+    if (html.includes("data-reactroot") || html.includes("__REACT_")) techSet.add("React");
+
+    const formRegex = /<form\b[^>]{0,600}>/gi;
+    let formMatch: RegExpExecArray | null;
+    while ((formMatch = formRegex.exec(html)) !== null) {
+      formsCount += 1;
+      const actionMatch = formMatch[0].match(/\baction\s*=\s*["'](http:\/\/[^"'\s>]{1,300})["']/i);
+      if (actionMatch?.[1] && insecureFormActions.length < 20) {
+        insecureFormActions.push(actionMatch[1]);
+      }
+    }
+
+    const scriptRegex = /<script\b[^>]{0,1000}>/gi;
+    let scriptMatch: RegExpExecArray | null;
+    while ((scriptMatch = scriptRegex.exec(html)) !== null) {
+      const tag = scriptMatch[0];
+      const srcMatch = tag.match(/\bsrc\s*=\s*["']([^"'\s>]{1,500})["']/i);
+      if (srcMatch?.[1]) {
+        const rawSrc = srcMatch[1];
+        let isExternal = false;
+        try {
+          const resolved = new URL(rawSrc, finalParsed.origin);
+          isExternal = resolved.origin !== finalParsed.origin;
+        } catch {
+          isExternal = rawSrc.startsWith("http://") || rawSrc.startsWith("https://") || rawSrc.startsWith("//");
+        }
+        if (isExternal && externalScripts.length < 30) {
+          const hasIntegrity = /\bintegrity\s*=\s*["'][^"']{1,200}["']/i.test(tag);
+          externalScripts.push({ src: rawSrc, hasIntegrity });
+        }
+      } else {
+        inlineScriptsCount += 1;
+      }
+    }
+
+    const apiRegex = /["'](\/(?:api|graphql|v[1-9])\/[a-zA-Z0-9._\-\/]{1,120})["']/g;
+    let apiMatch: RegExpExecArray | null;
+    while ((apiMatch = apiRegex.exec(html)) !== null) {
+      if (apiMatch[1]) {
+        apiPathSet.add(apiMatch[1]);
+        if (apiPathSet.size >= 25) break;
+      }
+    }
+  }
+
+  return {
+    contentType,
+    pageTitle,
+    serverHeader,
+    poweredBy,
+    detectedTechnologies: Array.from(techSet).slice(0, 20),
+    cookies: parseCookiesMetadata(headers),
+    formsCount,
+    insecureFormActions,
+    externalScripts,
+    inlineScriptsCount,
+    exposedApiPaths: Array.from(apiPathSet),
+    htmlSampledBytes,
+    truncated,
+  };
+}
+
 export function clearUrlAuditCache(): void {
   urlAuditCache.clear();
 }
@@ -554,11 +799,13 @@ export async function auditUrlSecurity(
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   const checkSensitiveFiles = options.checkSensitiveFiles ?? true;
+  const extractSurface = options.extractSurface ?? true;
+  const maxSurfaceBytes = options.maxSurfaceBytes ?? DEFAULT_MAX_SURFACE_HTML_BYTES;
   const fetchFn = options.fetchFn ?? fetch;
   const lookupFn = options.lookupFn ?? ((hostname) => dns.lookup(hostname, { all: true }));
 
   const validatedInput = await assertSafePublicUrl(rawUrl, lookupFn);
-  const cacheKey = `${validatedInput.toString()}|sensitive:${checkSensitiveFiles}`;
+  const cacheKey = `${validatedInput.toString()}|sensitive:${checkSensitiveFiles}|surface:${extractSurface}`;
 
   if (!options.bypassCache) {
     const hit = urlAuditCache.get(cacheKey);
@@ -578,10 +825,21 @@ export async function auditUrlSecurity(
     lookupFn
   );
 
-  // Kita hanya membutuhkan status & headers; tutup body agar tidak menyedot payload besar
-  await cancelBodySafely(response);
-
   const finalParsed = new URL(finalUrl);
+  let surface: UrlSurfaceSummary | undefined;
+
+  if (extractSurface) {
+    const sampled = await readHtmlBodyBounded(response, maxSurfaceBytes);
+    surface = extractUrlSurface(
+      response.headers,
+      finalParsed,
+      sampled.html,
+      sampled.bytes,
+      sampled.truncated
+    );
+  } else {
+    await cancelBodySafely(response);
+  }
   const findings: Finding[] = [];
   const headersAudit: HeaderAuditItem[] = [];
 
@@ -696,6 +954,7 @@ export async function auditUrlSecurity(
     corsStatus,
     headersAudit,
     findings,
+    ...(surface ? { surface } : {}),
     disclaimers: [
       "Audit URL bersifat pasif (hanya membaca respons HTTP standar tanpa simulasi serangan aktif).",
       "Skor tinggi tidak menjamin aplikasi bebas dari celah logika bisnis atau kerentanan di balik halaman login.",

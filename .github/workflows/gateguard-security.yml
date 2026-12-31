@@ -1,0 +1,65 @@
+name: GateGuard Security Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  security-audit:
+    name: Build, Test & GateGuard SARIF Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all workspaces
+        run: npm run build
+
+      - name: Run full test suite
+        run: npm run test
+
+      - name: Run GateGuard CLI Security Scan (SARIF)
+        id: gateguard_scan
+        continue-on-error: true
+        run: |
+          node apps/cli/dist/index.js scan . \
+            --format sarif \
+            --output gateguard.sarif \
+            --fail-on high
+        # Opsional: aktifkan AI Triage (BYOK) di CI dengan menambahkan secret GEMINI_API_KEY
+        # env:
+        #   GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        # lalu tambahkan flag: --provider gemini --ai-triage
+
+      - name: Print GateGuard Summary
+        if: always()
+        run: node apps/cli/dist/index.js scan . --format text || true
+
+      - name: Upload SARIF report to GitHub Security
+        if: always() && hashFiles('gateguard.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: gateguard.sarif
+          category: gateguard-security
+
+      - name: Enforce Quality Gate (fail on High/Critical)
+        if: steps.gateguard_scan.outcome == 'failure'
+        run: |
+          echo "GateGuard quality gate failed: kerentanan High/Critical terdeteksi."
+          exit 1

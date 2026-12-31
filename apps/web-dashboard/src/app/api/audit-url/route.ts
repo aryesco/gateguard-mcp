@@ -101,6 +101,7 @@ export async function POST(request: Request) {
         headersAudit: audit.headersAudit,
         reputation,
         findings: uniqueFindings,
+        surface: audit.surface,
         disclaimers,
         cached: audit.cached,
         auditedAt: new Date().toISOString(),
