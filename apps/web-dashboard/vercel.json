@@ -1,4 +1,4 @@
 {
   "installCommand": "cd ../.. && npm install --include=dev",
-  "buildCommand": "cd ../.. && npm run build -w @gateguard/core && npm run build -w @gateguard/web-dashboard"
+  "buildCommand": "cd ../.. && npm run build -w @gateguard/core && npm run build -w @gateguard/agent && npm run build -w @gateguard/web-dashboard"
 }
