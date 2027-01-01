@@ -40,6 +40,14 @@ export interface SarifLog {
   }>;
 }
 
+const SEVERITY_ORDER: Record<Severity, number> = {
+  info: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+  critical: 4,
+};
+
 function mapSeverityToSarifLevel(severity: Severity): "error" | "warning" | "note" {
   if (severity === "critical" || severity === "high") return "error";
   if (severity === "medium") return "warning";
@@ -61,39 +69,74 @@ function mapSeverityToSecurityScore(severity: Severity): string {
   }
 }
 
+function sanitizeSingleLine(value: string): string {
+  return value.replace(/\r?\n+/g, " ").trim();
+}
+
+function formatMdCodeCell(value: string): string {
+  const cleaned = sanitizeSingleLine(value).replace(/\|/g, "\\|");
+  const runs = cleaned.match(/`+/g);
+  const maxRun = runs ? Math.max(...runs.map((m) => m.length)) : 0;
+  const fence = "`".repeat(maxRun + 1);
+  const pad = cleaned.startsWith("`") || cleaned.endsWith("`");
+  return pad ? `${fence} ${cleaned} ${fence}` : `${fence}${cleaned}${fence}`;
+}
+
 export function buildSarifReport(
   result: AutonomousAuditResult,
   toolVersion = "0.1.0"
 ): SarifLog {
-  const ruleMap = new Map<string, Finding>();
+  const ruleMap = new Map<
+    string,
+    {
+      representative: Finding;
+      highestSeverity: Severity;
+      tags: Set<string>;
+    }
+  >();
+
   for (const finding of result.findings) {
-    if (!ruleMap.has(finding.ruleId)) {
-      ruleMap.set(finding.ruleId, finding);
+    const existing = ruleMap.get(finding.ruleId);
+    if (!existing) {
+      const tags = new Set<string>(["security", finding.category]);
+      if (finding.cweId) tags.add(`external/cwe/${finding.cweId.toLowerCase()}`);
+      if (finding.cveIds?.length) {
+        for (const cve of finding.cveIds) tags.add(cve);
+      }
+      ruleMap.set(finding.ruleId, {
+        representative: finding,
+        highestSeverity: finding.severity,
+        tags,
+      });
+    } else {
+      if (SEVERITY_ORDER[finding.severity] > SEVERITY_ORDER[existing.highestSeverity]) {
+        existing.highestSeverity = finding.severity;
+        existing.representative = finding;
+      }
+      existing.tags.add(finding.category);
+      if (finding.cweId) existing.tags.add(`external/cwe/${finding.cweId.toLowerCase()}`);
+      if (finding.cveIds?.length) {
+        for (const cve of finding.cveIds) existing.tags.add(cve);
+      }
     }
   }
 
-  const rules = Array.from(ruleMap.values()).map((f) => {
-    const tags = ["security", f.category];
-    if (f.cweId) tags.push(`external/cwe/${f.cweId.toLowerCase()}`);
-    if (f.cveIds?.length) tags.push(...f.cveIds);
-
-    return {
-      id: f.ruleId,
-      name: f.ruleId,
-      shortDescription: { text: f.title },
-      fullDescription: { text: f.description },
-      help: { text: `Remediation: ${f.remediation}` },
-      properties: {
-        tags,
-        "security-severity": mapSeverityToSecurityScore(f.severity),
-      },
-    };
-  });
+  const rules = Array.from(ruleMap.values()).map(({ representative: f, highestSeverity, tags }) => ({
+    id: f.ruleId,
+    name: f.ruleId,
+    shortDescription: { text: f.title },
+    fullDescription: { text: f.description },
+    help: { text: `Remediation: ${f.remediation}` },
+    properties: {
+      tags: Array.from(tags),
+      "security-severity": mapSeverityToSecurityScore(highestSeverity),
+    },
+  }));
 
   const results = result.findings.map((f) => {
     const artifactUri = f.location?.file
-      ? f.location.file.replace(/\\/g, "/")
-      : f.location?.url ?? result.targetLabel;
+      ? f.location.file.replace(/\\/g, "/").replace(/^\.\//, "")
+      : f.location?.url ?? result.targetLabel.replace(/\\/g, "/");
 
     const region =
       f.location?.file && f.location.lineStart
@@ -146,7 +189,7 @@ export function buildSarifReport(
 
 export function formatMarkdownReport(result: AutonomousAuditResult): string {
   const lines: string[] = [
-    `# GateGuard Security Report — ${result.targetLabel}`,
+    `# GateGuard Security Report \u2014 ${sanitizeSingleLine(result.targetLabel)}`,
     "",
     `- **Score:** ${result.score}/100 (Grade **${result.grade}**)`,
     `- **Summary:** Critical: ${result.summary.critical} | High: ${result.summary.high} | Medium: ${result.summary.medium} | Low: ${result.summary.low} | Info: ${result.summary.info}`,
@@ -169,15 +212,17 @@ export function formatMarkdownReport(result: AutonomousAuditResult): string {
       const loc = f.location?.file
         ? `${f.location.file}${f.location.lineStart ? `:${f.location.lineStart}` : ""}`
         : f.location?.url ?? "-";
-      const safeTitle = f.title.replace(/\|/g, "\\|");
-      lines.push(`| ${f.severity.toUpperCase()} | \`${f.ruleId}\` | \`${loc}\` | ${safeTitle} |`);
+      const safeTitle = sanitizeSingleLine(f.title).replace(/\|/g, "\\|");
+      lines.push(
+        `| ${f.severity.toUpperCase()} | ${formatMdCodeCell(f.ruleId)} | ${formatMdCodeCell(loc)} | ${safeTitle} |`
+      );
     }
   }
 
   if (result.warnings.length > 0) {
     lines.push("", "## Warnings");
     for (const w of result.warnings) {
-      lines.push(`- ${w}`);
+      lines.push(`- ${sanitizeSingleLine(w)}`);
     }
   }
 
@@ -197,14 +242,14 @@ export function formatTerminalReport(result: AutonomousAuditResult): string {
   }
 
   if (result.findings.length === 0) {
-    lines.push("Status: CLEAN — tidak ada temuan aktif.");
+    lines.push("Status: CLEAN \u2014 tidak ada temuan aktif.");
   } else {
     lines.push("");
     for (const f of result.findings) {
       const loc = f.location?.file
         ? `${f.location.file}${f.location.lineStart ? `:${f.location.lineStart}` : ""}`
         : f.location?.url ?? "-";
-      lines.push(`[${f.severity.toUpperCase()}] ${f.ruleId} (${loc}) — ${f.title}`);
+      lines.push(`[${f.severity.toUpperCase()}] ${f.ruleId} (${loc}) \u2014 ${f.title}`);
       lines.push(`  Fix: ${f.remediation}`);
     }
   }

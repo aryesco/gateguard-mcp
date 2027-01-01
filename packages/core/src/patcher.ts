@@ -30,6 +30,7 @@ export interface ApplyPatchResult {
 }
 
 const MAX_PATCH_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
+const MAX_BACKUP_BASENAME_CHARS = 100;
 const PROTECTED_SEGMENTS = new Set([".git", ".gateguard-backups"]);
 
 function hasProtectedSegment(relativePath: string): boolean {
@@ -86,6 +87,26 @@ function assertNotProtectedRepoPath(resolvedRoot: string, absTarget: string): vo
       throw err;
     }
   }
+}
+
+async function hasSymlinkInRelativePath(
+  resolvedRoot: string,
+  relPosix: string
+): Promise<boolean> {
+  const segments = relPosix.split("/").filter(Boolean);
+  let current = resolvedRoot;
+  for (const seg of segments) {
+    current = path.join(current, seg);
+    try {
+      const lst = await fs.lstat(/* turbopackIgnore: true */ current);
+      if (lst.isSymbolicLink()) return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") break;
+      throw err;
+    }
+  }
+  return false;
 }
 
 function buildUnifiedDiff(
@@ -171,6 +192,7 @@ export async function applySecurityPatch(
 
   let resolvedRoot = "";
   let absTarget = "";
+  let origMode = 0o644;
   let relFile: string;
   let rawContent: string;
 
@@ -181,8 +203,19 @@ export async function applySecurityPatch(
     relFile = path.relative(resolvedRoot, absTarget).replace(/\\/g, "/");
 
     try {
-      const stat = await fs.stat(/* turbopackIgnore: true */ absTarget);
-      if (!stat.isFile()) {
+      if (await hasSymlinkInRelativePath(resolvedRoot, relFile)) {
+        return {
+          status: "rejected",
+          filePath: relFile,
+          unifiedDiff: "",
+          backupCreated: false,
+          reason: `Target "${relFile}" adalah atau melewati symbolic link yang tidak diizinkan.`,
+          nextStep: "Pilih file teks reguler langsung di dalam workspace.",
+        };
+      }
+
+      const stat = await fs.lstat(/* turbopackIgnore: true */ absTarget);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
         return {
           status: "rejected",
           filePath: relFile,
@@ -192,6 +225,7 @@ export async function applySecurityPatch(
           nextStep: "Pilih file teks reguler di dalam workspace.",
         };
       }
+      origMode = stat.mode & 0o777;
       if (stat.size > MAX_PATCH_FILE_BYTES) {
         return {
           status: "rejected",
@@ -279,6 +313,17 @@ export async function applySecurityPatch(
     }
   }
 
+  if (input.patchedSnippet.includes("\0")) {
+    return {
+      status: "rejected",
+      filePath: relFile,
+      unifiedDiff: "",
+      backupCreated: false,
+      reason: "patchedSnippet mengandung karakter null-byte biner yang tidak diizinkan.",
+      nextStep: "Pastikan patchedSnippet hanya berisi teks UTF-8 yang valid.",
+    };
+  }
+
   const eol = rawContent.includes("\r\n") ? "\r\n" : "\n";
   const contentNorm = rawContent.replace(/\r\n/g, "\n");
   const origNorm = input.originalSnippet.replace(/\r\n/g, "\n");
@@ -335,6 +380,20 @@ export async function applySecurityPatch(
     contentNorm.slice(0, matchIndex) +
     patchNorm +
     contentNorm.slice(matchIndex + origNorm.length);
+
+  const finalContent = eol === "\r\n" ? updatedNorm.replace(/\n/g, "\r\n") : updatedNorm;
+
+  if (utf8ByteLength(finalContent) > MAX_PATCH_FILE_BYTES) {
+    return {
+      status: "rejected",
+      filePath: relFile,
+      unifiedDiff: "",
+      backupCreated: false,
+      reason: `Hasil patch untuk "${relFile}" melebihi batas aman 5 MB.`,
+      nextStep: "Perkecil ukuran perubahan patch.",
+    };
+  }
+
   const unifiedDiff = buildUnifiedDiff(relFile, contentNorm, updatedNorm);
 
   if (dryRun) {
@@ -348,17 +407,41 @@ export async function applySecurityPatch(
     };
   }
 
-  const finalContent = eol === "\r\n" ? updatedNorm.replace(/\n/g, "\r\n") : updatedNorm;
-
   if (isLocal) {
-    const safeBackupName = relFile.replace(/[^A-Za-z0-9._-]/g, "_");
+    const rawSafeName = relFile.replace(/[^A-Za-z0-9._-]/g, "_");
+    const safeBackupName =
+      rawSafeName.length > MAX_BACKUP_BASENAME_CHARS
+        ? rawSafeName.slice(-MAX_BACKUP_BASENAME_CHARS)
+        : rawSafeName;
     const uniqueSuffix = crypto.randomBytes(4).toString("hex");
     const backupRel = `.gateguard-backups/${Date.now()}-${uniqueSuffix}-${safeBackupName}.bak`;
     const backupAbs = assertWithinWorkspace(resolvedRoot, backupRel);
 
-    await fs.mkdir(path.dirname(backupAbs), { recursive: true });
-    await fs.writeFile(backupAbs, rawContent, "utf8");
-    await fs.writeFile(absTarget, finalContent, "utf8");
+    await fs.mkdir(path.dirname(backupAbs), { recursive: true, mode: 0o700 });
+    if (await hasSymlinkInRelativePath(resolvedRoot, backupRel)) {
+      throw new Error("Akses ditolak: direktori backup mengarah ke symbolic link.");
+    }
+    await fs.writeFile(backupAbs, rawContent, { encoding: "utf8", flag: "wx", mode: 0o600 });
+
+    // Re-verifikasi target bukan symlink lalu tulis secara atomik via file sementara
+    if (await hasSymlinkInRelativePath(resolvedRoot, relFile)) {
+      throw new Error(`Akses ditolak: target "${relFile}" berubah menjadi symbolic link.`);
+    }
+    const tmpTarget = path.join(
+      path.dirname(absTarget),
+      `.gateguard-tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`
+    );
+    try {
+      await fs.writeFile(tmpTarget, finalContent, {
+        encoding: "utf8",
+        flag: "wx",
+        mode: origMode || 0o644,
+      });
+      await fs.rename(tmpTarget, absTarget);
+    } catch (writeErr) {
+      await fs.unlink(tmpTarget).catch(() => {});
+      throw writeErr;
+    }
 
     return {
       status: "applied",

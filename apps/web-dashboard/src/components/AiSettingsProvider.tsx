@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -224,12 +225,17 @@ export function AiSettingsProvider({ children }: { children: ReactNode }) {
 
   const selectProvider = useCallback((provider: ClientAiProviderId) => {
     const meta = findProviderMeta(provider);
-    setSettings((prev) => ({
-      ...prev,
-      provider,
-      model: meta.defaultModel,
-      baseUrl: meta.defaultBaseUrl,
-    }));
+    setSettings((prev) => {
+      if (prev.provider === provider) return prev;
+      // Kosongkan apiKey saat berpindah penyedia agar kredensial lama tidak pernah terkirim ke endpoint lain
+      return {
+        ...prev,
+        provider,
+        apiKey: "",
+        model: meta.defaultModel,
+        baseUrl: meta.defaultBaseUrl,
+      };
+    });
   }, []);
 
   const clearApiKey = useCallback(() => {
@@ -305,22 +311,31 @@ function AiSettingsModal() {
     ok: boolean;
     message: string;
   } | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") closeModal();
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      abortRef.current?.abort();
+    };
   }, [closeModal]);
 
   const handleTest = async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setTesting(true);
     setTestResult(null);
     try {
       const res = await fetch("/api/ai/test", {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           provider: settings.provider,
           apiKey: settings.apiKey.trim(),
@@ -328,12 +343,13 @@ function AiSettingsModal() {
           baseUrl: settings.baseUrl.trim() || undefined,
         }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         model?: string;
         latencyMs?: number;
         error?: string;
       };
+      if (controller.signal.aborted) return;
       if (res.ok && data.ok) {
         setTestResult({
           ok: true,
@@ -342,16 +358,21 @@ function AiSettingsModal() {
       } else {
         setTestResult({
           ok: false,
-          message: data.error ?? "Gagal terhubung ke penyedia AI.",
+          message: data.error ?? `Gagal terhubung ke penyedia AI (HTTP ${res.status}).`,
         });
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (controller.signal.aborted) return;
       setTestResult({
         ok: false,
         message: "Gagal menghubungi server GateGuard untuk uji koneksi.",
       });
     } finally {
-      setTesting(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setTesting(false);
+      }
     }
   };
 
@@ -377,7 +398,7 @@ function AiSettingsModal() {
                 AI Brain Settings (BYOK)
               </h2>
               <p className="text-[12px] text-on-surface-variant">
-                Bring Your Own Key — 0-Cost &amp; stateless
+                Bring Your Own Key &mdash; 0-Cost &amp; stateless
               </p>
             </div>
           </div>
@@ -406,6 +427,8 @@ function AiSettingsModal() {
                     key={p.id}
                     type="button"
                     onClick={() => {
+                      abortRef.current?.abort();
+                      setTesting(false);
                       selectProvider(p.id);
                       setTestResult(null);
                     }}

@@ -4,7 +4,8 @@ import { MemoryWorkspace } from "@gateguard/core";
 import { apiJson, readJsonBodySafe } from "@/lib/apiUtils";
 import {
   AiConfigInputSchema,
-  buildValidatedAiConfig,
+  AiConfigValidationError,
+  buildValidatedAiConfigAsync,
   MAX_WORKSPACE_PAYLOAD_BYTES,
   sanitizeSecretError,
   WorkspaceFilesSchema,
@@ -29,7 +30,14 @@ export async function POST(request: Request) {
   if (!limit.allowed) {
     return apiJson(
       { error: `Terlalu banyak permintaan. Coba lagi dalam ${limit.retryAfterSec} detik.` },
-      { status: 429, headers: { "Retry-After": String(limit.retryAfterSec) } }
+      {
+        status: 429,
+        headers: {
+          "Retry-After": String(limit.retryAfterSec),
+          "X-RateLimit-Limit": String(RATE_LIMIT_MAX_REQUESTS),
+          "X-RateLimit-Remaining": "0",
+        },
+      }
     );
   }
 
@@ -45,15 +53,17 @@ export async function POST(request: Request) {
   }
 
   const userApiKey = parsed.data.aiConfig?.apiKey;
+  let stage: "validate" | "run" = "validate";
 
   try {
     const workspace = new MemoryWorkspace(parsed.data.files, {
       rootLabel: parsed.data.rootLabel,
     });
     const aiConfig = parsed.data.aiConfig
-      ? buildValidatedAiConfig(parsed.data.aiConfig)
+      ? await buildValidatedAiConfigAsync(parsed.data.aiConfig)
       : null;
 
+    stage = "run";
     const result = await runAutonomousAudit(aiConfig, {
       workspace,
       includeDependencies: parsed.data.includeDependencies,
@@ -76,11 +86,12 @@ export async function POST(request: Request) {
       }
     );
   } catch (err) {
+    const status = stage === "validate" || err instanceof AiConfigValidationError ? 400 : 502;
     return apiJson(
       {
         error: sanitizeSecretError(err, "Pemindaian workspace gagal dijalankan.", [userApiKey]),
       },
-      { status: 400 }
+      { status }
     );
   }
 }

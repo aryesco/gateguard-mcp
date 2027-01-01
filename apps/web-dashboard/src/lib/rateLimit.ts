@@ -29,10 +29,18 @@ function extractValidIp(raw: string | null, pickLast = false): string | null {
 }
 
 export function getClientIp(request: Request): string {
-  // Prioritaskan header dari edge/reverse proxy tepercaya agar tidak mudah di-spoof klien
+  // Hanya percaya header proxy spesifik platform jika runtime benar-benar berjalan di platform tersebut
+  if (process.env.VERCEL) {
+    const vercelIp = extractValidIp(request.headers.get("x-vercel-forwarded-for"));
+    if (vercelIp) return vercelIp;
+  }
+
+  if (process.env.GATEGUARD_TRUST_CLOUDFLARE === "true") {
+    const cfIp = extractValidIp(request.headers.get("cf-connecting-ip"));
+    if (cfIp) return cfIp;
+  }
+
   return (
-    extractValidIp(request.headers.get("x-vercel-forwarded-for")) ??
-    extractValidIp(request.headers.get("cf-connecting-ip")) ??
     extractValidIp(request.headers.get("x-real-ip")) ??
     extractValidIp(request.headers.get("x-forwarded-for"), true) ??
     "unknown"

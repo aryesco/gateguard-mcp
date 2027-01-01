@@ -15,6 +15,7 @@ if (!fs.existsSync(sourceVsDir)) {
   throw new Error(`Direktori aset Monaco tidak ditemukan di: ${sourceVsDir}`);
 }
 
+fs.rmSync(targetVsDir, { recursive: true, force: true });
 fs.mkdirSync(path.dirname(targetVsDir), { recursive: true });
 fs.cpSync(sourceVsDir, targetVsDir, { recursive: true, force: true });
 console.log(`Monaco assets disinkronkan ke ${path.relative(appRoot, targetVsDir)}`);

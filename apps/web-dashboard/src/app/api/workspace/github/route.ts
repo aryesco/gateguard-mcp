@@ -1,16 +1,25 @@
+import crypto from "node:crypto";
 import { z } from "zod";
 import { DEFAULT_IGNORED_DIRS, hasIgnoredDirectory, normalizeWorkspacePath } from "@gateguard/core";
 import { apiJson, readJsonBodySafe } from "@/lib/apiUtils";
 import { MAX_WORKSPACE_PAYLOAD_BYTES, sanitizeSecretError } from "@/lib/aiApiUtils";
-import { checkRateLimit, getClientIp } from "@/lib/rateLimit";
+import { checkRateLimit, getClientIp, RATE_LIMIT_MAX_REQUESTS } from "@/lib/rateLimit";
 
 export const runtime = "nodejs";
 
 const GITHUB_API_BASE = "https://api.github.com";
+const GITHUB_FETCH_TIMEOUT_MS = 15_000;
 const MAX_IMPORT_FILES = 120;
 const MAX_IMPORT_TOTAL_BYTES = 1.8 * 1024 * 1024; // 1.8 MB
 const MAX_IMPORT_SINGLE_FILE_BYTES = 180 * 1024; // 180 KB
 const FETCH_CONCURRENCY = 6;
+
+class GithubValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GithubValidationError";
+  }
+}
 
 const ALLOWED_TEXT_EXTS = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
@@ -24,19 +33,63 @@ const ALLOWED_BASENAMES = new Set([
   "package-lock.json", "cargo.toml", "cargo.lock", ".gitignore",
 ]);
 
+function isValidGithubSlug(val: string): boolean {
+  return /^[A-Za-z0-9_.-]{1,100}$/.test(val) && val !== "." && val !== "..";
+}
+
+function validateAndEncodeBranch(rawBranch: string): { branch: string; encodedPath: string } {
+  const branch = rawBranch.trim();
+  if (
+    !branch ||
+    branch.length > 120 ||
+    !/^[A-Za-z0-9._\/-]+$/.test(branch) ||
+    branch.startsWith("/") ||
+    branch.endsWith("/") ||
+    branch.includes("//") ||
+    branch.includes("..") ||
+    branch.endsWith(".lock")
+  ) {
+    throw new GithubValidationError("Nama branch GitHub tidak valid.");
+  }
+
+  const segments = branch.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      throw new GithubValidationError("Nama branch GitHub mengandung segmen path terlarang.");
+    }
+  }
+
+  return {
+    branch,
+    encodedPath: segments.map((seg) => encodeURIComponent(seg)).join("/"),
+  };
+}
+
+const GithubTokenSchema = z
+  .string()
+  .trim()
+  .max(300)
+  .refine(
+    (v) => v.length === 0 || /^[^\s\r\n]+$/.test(v),
+    "GitHub token tidak boleh mengandung spasi atau karakter kontrol."
+  );
+
 const GithubRequestSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("import"),
     repoUrl: z.string().trim().min(1, "Link repositori GitHub wajib diisi.").max(300),
     branch: z.string().trim().max(120).optional(),
-    token: z.string().trim().max(300).optional(),
+    token: GithubTokenSchema.optional(),
   }),
   z.object({
     action: z.literal("create_pr"),
-    owner: z.string().regex(/^[A-Za-z0-9_.-]{1,100}$/, "Owner GitHub tidak valid."),
-    repo: z.string().regex(/^[A-Za-z0-9_.-]{1,100}$/, "Nama repo GitHub tidak valid."),
-    baseBranch: z.string().regex(/^[A-Za-z0-9._\/-]{1,120}$/, "Nama branch tidak valid."),
-    token: z.string().trim().min(10, "GitHub Personal Access Token wajib diisi untuk membuat PR.").max(300),
+    owner: z.string().refine(isValidGithubSlug, "Owner GitHub tidak valid."),
+    repo: z.string().refine(isValidGithubSlug, "Nama repo GitHub tidak valid."),
+    baseBranch: z.string().trim().min(1).max(120),
+    token: GithubTokenSchema.refine(
+      (v) => v.length >= 10,
+      "GitHub Personal Access Token wajib diisi untuk membuat PR."
+    ),
     prTitle: z.string().trim().min(1).max(200).optional(),
     prBody: z.string().trim().max(8000).optional(),
     changes: z
@@ -56,30 +109,46 @@ function parseGithubRepoRef(rawInput: string): { owner: string; repo: string; br
 
   const shorthand = trimmed.match(/^([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})$/);
   if (shorthand) {
-    return { owner: shorthand[1], repo: shorthand[2] };
+    const [, owner, repo] = shorthand;
+    if (!isValidGithubSlug(owner) || !isValidGithubSlug(repo)) {
+      throw new GithubValidationError("Nama owner atau repositori GitHub tidak valid.");
+    }
+    return { owner, repo };
   }
 
   let parsed: URL;
   try {
     parsed = new URL(trimmed.startsWith("http") ? trimmed : `https://${trimmed}`);
   } catch {
-    throw new Error("Format link GitHub tidak valid. Gunakan https://github.com/owner/repo atau owner/repo.");
+    throw new GithubValidationError(
+      "Format link GitHub tidak valid. Gunakan https://github.com/owner/repo atau owner/repo."
+    );
+  }
+
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new GithubValidationError("Protokol link GitHub harus https.");
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new GithubValidationError("URL GitHub tidak boleh menyertakan kredensial.");
   }
 
   const host = parsed.hostname.toLowerCase();
   if (host !== "github.com" && host !== "www.github.com") {
-    throw new Error("Hanya domain github.com yang didukung.");
+    throw new GithubValidationError("Hanya domain github.com yang didukung.");
   }
 
   const parts = parsed.pathname.split("/").filter(Boolean);
   if (parts.length < 2) {
-    throw new Error("URL GitHub harus menyertakan owner dan nama repositori.");
+    throw new GithubValidationError("URL GitHub harus menyertakan owner dan nama repositori.");
   }
 
   const owner = parts[0];
   const repo = parts[1].replace(/\.git$/i, "");
-  if (!/^[A-Za-z0-9_.-]{1,100}$/.test(owner) || !/^[A-Za-z0-9_.-]{1,100}$/.test(repo)) {
-    throw new Error("Nama owner atau repositori GitHub mengandung karakter tidak valid.");
+  if (!isValidGithubSlug(owner) || !isValidGithubSlug(repo)) {
+    throw new GithubValidationError(
+      "Nama owner atau repositori GitHub mengandung karakter tidak valid."
+    );
   }
 
   const branch = parts[2] === "tree" && parts[3] ? parts.slice(3).join("/") : undefined;
@@ -108,9 +177,49 @@ function githubHeaders(token?: string): Record<string, string> {
   return headers;
 }
 
+async function readTextWithByteLimit(res: Response, maxBytes: number): Promise<string | null> {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    return null;
+  }
+
+  if (!res.body) {
+    const text = await res.text();
+    return Buffer.byteLength(text, "utf8") <= maxBytes ? text : null;
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+}
+
 async function ghJson<T>(url: string, init: RequestInit, token?: string): Promise<T> {
   const res = await fetch(url, {
     ...init,
+    signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
     headers: {
       ...githubHeaders(token),
       ...(init.headers as Record<string, string> | undefined),
@@ -131,7 +240,14 @@ export async function POST(request: Request) {
   if (!limit.allowed) {
     return apiJson(
       { error: `Terlalu banyak permintaan. Coba lagi dalam ${limit.retryAfterSec} detik.` },
-      { status: 429, headers: { "Retry-After": String(limit.retryAfterSec) } }
+      {
+        status: 429,
+        headers: {
+          "Retry-After": String(limit.retryAfterSec),
+          "X-RateLimit-Limit": String(RATE_LIMIT_MAX_REQUESTS),
+          "X-RateLimit-Remaining": "0",
+        },
+      }
     );
   }
 
@@ -147,6 +263,10 @@ export async function POST(request: Request) {
   }
 
   const userToken = parsed.data.token;
+  const rateHeaders = {
+    "X-RateLimit-Limit": String(RATE_LIMIT_MAX_REQUESTS),
+    "X-RateLimit-Remaining": String(limit.remaining),
+  };
 
   try {
     if (parsed.data.action === "import") {
@@ -157,12 +277,14 @@ export async function POST(request: Request) {
         userToken
       );
 
-      const branch = parsed.data.branch?.trim() || ref.branch || repoMeta.default_branch || "main";
+      const rawBranch = parsed.data.branch?.trim() || ref.branch || repoMeta.default_branch || "main";
+      const { branch, encodedPath: encodedBranch } = validateAndEncodeBranch(rawBranch);
+
       const treeData = await ghJson<{
         truncated?: boolean;
         tree: Array<{ path: string; type: string; sha: string; size?: number }>;
       }>(
-        `${GITHUB_API_BASE}/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+        `${GITHUB_API_BASE}/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/git/trees/${encodedBranch}?recursive=1`,
         { method: "GET" },
         userToken
       );
@@ -210,12 +332,18 @@ export async function POST(request: Request) {
                   .split("/")
                   .map((seg) => encodeURIComponent(seg))
                   .join("/");
-                const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/${encodeURIComponent(branch)}/${encodedPath}`;
+                const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/${encodedBranch}/${encodedPath}`;
                 const rawRes = await fetch(rawUrl, {
+                  signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
                   headers: { "user-agent": "GateGuard-AI-Workbench/0.1" },
                 });
                 if (!rawRes.ok) continue;
-                text = await rawRes.text();
+                const boundedText = await readTextWithByteLimit(
+                  rawRes,
+                  MAX_IMPORT_SINGLE_FILE_BYTES
+                );
+                if (boundedText === null) continue;
+                text = boundedText;
               }
 
               if (!text || text.includes("\0")) continue;
@@ -234,26 +362,51 @@ export async function POST(request: Request) {
 
       await Promise.all(workers);
 
-      return apiJson({
-        owner: ref.owner,
-        repo: ref.repo,
-        fullName: repoMeta.full_name,
-        branch,
-        isPrivate: repoMeta.private,
-        files,
-        importedCount: Object.keys(files).length,
-        totalTreeFiles: blobs.length,
-        skippedCount: Math.max(0, blobs.length - Object.keys(files).length),
-        truncated: Boolean(treeData.truncated) || eligible.length > MAX_IMPORT_FILES,
-      });
+      return apiJson(
+        {
+          owner: ref.owner,
+          repo: ref.repo,
+          fullName: repoMeta.full_name,
+          branch,
+          isPrivate: repoMeta.private,
+          files,
+          importedCount: Object.keys(files).length,
+          totalTreeFiles: blobs.length,
+          skippedCount: Math.max(0, blobs.length - Object.keys(files).length),
+          truncated: Boolean(treeData.truncated) || eligible.length > MAX_IMPORT_FILES,
+        },
+        { headers: rateHeaders }
+      );
     }
 
     // --- action: "create_pr" ---
-    const { owner, repo, baseBranch, token, changes } = parsed.data;
+    const { owner, repo, token, changes } = parsed.data;
+    const { branch: baseBranch, encodedPath: encodedBaseBranch } = validateAndEncodeBranch(
+      parsed.data.baseBranch
+    );
+
+    const normalizedChanges: Array<{ safePath: string; content: string }> = [];
+    const seenPaths = new Set<string>();
+    for (const change of changes) {
+      let safePath: string;
+      try {
+        safePath = normalizeWorkspacePath(change.path);
+      } catch (pathErr) {
+        throw new GithubValidationError(
+          pathErr instanceof Error ? pathErr.message : "Path file perubahan tidak valid."
+        );
+      }
+      if (seenPaths.has(safePath)) {
+        throw new GithubValidationError(`Path perubahan duplikat terdeteksi: "${safePath}".`);
+      }
+      seenPaths.add(safePath);
+      normalizedChanges.push({ safePath, content: change.content });
+    }
+
     const repoBase = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
 
     const refData = await ghJson<{ object: { sha: string } }>(
-      `${repoBase}/git/ref/heads/${encodeURIComponent(baseBranch)}`,
+      `${repoBase}/git/ref/heads/${encodedBaseBranch}`,
       { method: "GET" },
       token
     );
@@ -266,8 +419,7 @@ export async function POST(request: Request) {
     );
 
     const treeEntries: Array<{ path: string; mode: "100644"; type: "blob"; sha: string }> = [];
-    for (const change of changes) {
-      const safePath = normalizeWorkspacePath(change.path);
+    for (const change of normalizedChanges) {
       const blob = await ghJson<{ sha: string }>(
         `${repoBase}/git/blobs`,
         {
@@ -277,7 +429,7 @@ export async function POST(request: Request) {
         },
         token
       );
-      treeEntries.push({ path: safePath, mode: "100644", type: "blob", sha: blob.sha });
+      treeEntries.push({ path: change.safePath, mode: "100644", type: "blob", sha: blob.sha });
     }
 
     const newTree = await ghJson<{ sha: string }>(
@@ -290,7 +442,7 @@ export async function POST(request: Request) {
       token
     );
 
-    const branchName = `gateguard/security-fix-${Date.now()}`;
+    const branchName = `gateguard/security-fix-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
     const commitMsg =
       parsed.data.prTitle?.trim() || "fix(security): apply GateGuard AI security patches";
 
@@ -338,19 +490,23 @@ export async function POST(request: Request) {
       token
     );
 
-    return apiJson({
-      ok: true,
-      prUrl: pr.html_url,
-      prNumber: pr.number,
-      branchName,
-      filesChanged: treeEntries.length,
-    });
+    return apiJson(
+      {
+        ok: true,
+        prUrl: pr.html_url,
+        prNumber: pr.number,
+        branchName,
+        filesChanged: treeEntries.length,
+      },
+      { headers: rateHeaders }
+    );
   } catch (err) {
+    const status = err instanceof GithubValidationError ? 400 : 502;
     return apiJson(
       {
         error: sanitizeSecretError(err, "Operasi GitHub gagal dijalankan.", [userToken]),
       },
-      { status: 502 }
+      { status }
     );
   }
 }

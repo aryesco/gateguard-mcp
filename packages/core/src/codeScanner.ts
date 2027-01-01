@@ -4,6 +4,8 @@ import { assertWithinWorkspace, maskSecret } from "./guards.js";
 import { LocalFsWorkspace, resolveWorkspace } from "./localWorkspace.js";
 import type { Finding, Severity } from "./schema.js";
 import {
+  DEFAULT_IGNORED_DIRS,
+  isIgnoredDirName,
   normalizeWorkspacePath,
   utf8ByteLength,
   type WorkspaceProvider,
@@ -33,22 +35,6 @@ export interface CodeScanResult {
   scannedFilesCount: number;
   findings: Finding[];
 }
-
-const DEFAULT_IGNORED_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  "target",
-  ".next",
-  ".nuxt",
-  ".turbo",
-  "coverage",
-  ".gateguard-backups",
-  "__pycache__",
-  ".venv",
-  "venv",
-]);
 
 const SCANNABLE_EXTENSIONS = new Set([
   ".ts",
@@ -98,7 +84,7 @@ const SECRET_RULES: SecretRule[] = [
     ruleId: "SECRET_AWS_ACCESS_KEY",
     secretType: "AWS Access Key ID",
     severity: "critical",
-    regex: /\b(AKIA[0-9A-Z]{16})\b/g,
+    regex: /\b((?:AKIA|ASIA)[0-9A-Z]{16})\b/g,
     extractGroup: 1,
     remediation: "Pindahkan AWS Access Key ke environment variable atau IAM Role, lalu segera revoke key yang terekspos.",
   },
@@ -114,7 +100,7 @@ const SECRET_RULES: SecretRule[] = [
     ruleId: "SECRET_STRIPE_LIVE_KEY",
     secretType: "Stripe Live Secret Key",
     severity: "critical",
-    regex: /\b(sk_live_[A-Za-z0-9]{16,})\b/g,
+    regex: /\b((?:sk|rk)_live_[A-Za-z0-9]{16,})\b/g,
     extractGroup: 1,
     remediation: "Pindahkan Stripe secret key ke .env (tidak di-commit) dan lakukan rotasi key di Dashboard Stripe.",
   },
@@ -125,6 +111,22 @@ const SECRET_RULES: SecretRule[] = [
     regex: /\b(AIza[0-9A-Za-z\-_]{35})\b/g,
     extractGroup: 1,
     remediation: "Pindahkan Google API Key ke environment variable dan batasi API restrictions di Google Cloud Console.",
+  },
+  {
+    ruleId: "SECRET_AI_PROVIDER_KEY",
+    secretType: "AI / LLM Provider API Key",
+    severity: "critical",
+    regex: /\b(sk-(?:proj-|ant-|or-v1-)[A-Za-z0-9\-_]{20,160}|gsk_[A-Za-z0-9]{20,160})\b/g,
+    extractGroup: 1,
+    remediation: "Hapus API key LLM dari kode sumber, simpan di environment variable, dan rotasi key di konsol penyedia AI.",
+  },
+  {
+    ruleId: "SECRET_SLACK_TOKEN",
+    secretType: "Slack API Token",
+    severity: "high",
+    regex: /\b(xox[baprs]-[0-9A-Za-z-]{10,120})\b/g,
+    extractGroup: 1,
+    remediation: "Hapus token Slack dari kode sumber, pindahkan ke secret manager, dan segera revoke di Slack App Console.",
   },
   {
     ruleId: "SECRET_PRIVATE_KEY",
@@ -138,7 +140,7 @@ const SECRET_RULES: SecretRule[] = [
     ruleId: "SECRET_DATABASE_URL_CREDENTIALS",
     secretType: "Database Connection String with Password",
     severity: "critical",
-    regex: /\b((?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s"']{1,128}:[^@\s"']{1,128}@[^\s"']{1,256})/gi,
+    regex: /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^:\s"'`]{1,128}:[^@\s"'`]{1,128}@[^\s"'`]{1,256})/gi,
     extractGroup: 1,
     remediation: "Pindahkan connection string database ke variabel lingkungan (DATABASE_URL) dan rotasi password database.",
   },
@@ -146,7 +148,7 @@ const SECRET_RULES: SecretRule[] = [
     ruleId: "SECRET_GENERIC_HARDCODED",
     secretType: "Hardcoded Credential / API Secret",
     severity: "high",
-    regex: /\b(?:api[_-]?key|api[_-]?secret|jwt[_-]?secret|client[_-]?secret|secret[_-]?key|access[_-]?token|db[_-]?password|password)\b\s*[:=]\s*["']([^"'\s]{10,256})["']/gi,
+    regex: /\b[A-Za-z0-9_]{0,40}(?:api[_-]?key|api[_-]?secret|jwt[_-]?secret|client[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|db[_-]?password|password)\b\s*[:=]\s*["'`]([^"'`\s]{10,256})["'`]/gi,
     extractGroup: 1,
     remediation: "Ganti nilai hardcoded dengan pembacaan environment variable (misalnya process.env.SECRET_NAME) dan tambahkan .env ke .gitignore.",
   },
@@ -154,7 +156,7 @@ const SECRET_RULES: SecretRule[] = [
     ruleId: "SECRET_GENERIC_HARDCODED",
     secretType: "Hardcoded Credential in .env File",
     severity: "high",
-    regex: /^\s*(?:export\s+)?[A-Z0-9_]*(?:API_KEY|API_SECRET|JWT_SECRET|CLIENT_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_KEY|DB_PASSWORD|PASSWORD)\s*=\s*([^\s#"']{10,256})/gi,
+    regex: /^\s*(?:export\s+)?[A-Z0-9_]*(?:API_KEY|API_SECRET|JWT_SECRET|CLIENT_SECRET|SECRET_KEY|ACCESS_TOKEN|AUTH_KEY|AUTH_TOKEN|DB_PASSWORD|PASSWORD)\s*=\s*([^\s#"'`]{10,256})/gi,
     extractGroup: 1,
     envOnly: true,
     remediation: "Pastikan file .env tidak di-commit ke Git (tambahkan ke .gitignore) dan rotasi kredensial jika sudah terekspos.",
@@ -253,6 +255,8 @@ const CODE_ONLY_EXTENSIONS = new Set([
   ".html",
 ]);
 
+const HASH_COMMENT_EXTENSIONS = new Set([".py", ".rb", ".sh", ".ps1"]);
+
 function isDotEnvFile(filePath: string): boolean {
   const base = path.basename(filePath).toLowerCase();
   return base === ".env" || base.startsWith(".env.");
@@ -309,12 +313,15 @@ async function collectFiles(
 
   if (targetFiles && targetFiles.length > 0) {
     const validated: string[] = [];
+    const seen = new Set<string>();
     for (const target of targetFiles) {
       if (validated.length >= maxFiles) break;
       const absPath = assertWithinWorkspace(resolvedRoot, target);
+      if (seen.has(absPath)) continue;
       try {
-        const stat = await fs.stat(absPath);
-        if (stat.isFile()) {
+        const stat = await fs.lstat(absPath);
+        if (!stat.isSymbolicLink() && stat.isFile()) {
+          seen.add(absPath);
           validated.push(absPath);
         }
       } catch {
@@ -337,16 +344,18 @@ async function collectFiles(
       return;
     }
 
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
     for (const entry of entries) {
       if (collected.length >= maxFiles) return;
       if (entry.isSymbolicLink()) continue;
 
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
-        if (!includeIgnored && DEFAULT_IGNORED_DIRS.has(entry.name)) {
+        if (!includeIgnored && isIgnoredDirName(entry.name, DEFAULT_IGNORED_DIRS)) {
           continue;
         }
-        if (entry.name === ".git") continue;
+        if (entry.name.toLowerCase() === ".git") continue;
         await walk(fullPath);
       } else if (entry.isFile()) {
         if (shouldScanFile(fullPath)) {
@@ -362,8 +371,8 @@ async function collectFiles(
 
 async function readTextFileSafe(filePath: string, maxBytes: number): Promise<string | null> {
   try {
-    const stat = await fs.stat(filePath);
-    if (!stat.isFile() || stat.size > maxBytes) return null;
+    const stat = await fs.lstat(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > maxBytes) return null;
 
     const buf = await fs.readFile(filePath);
     if (buf.includes(0)) return null;
@@ -446,10 +455,13 @@ async function collectWorkspaceFiles(
 
   if (targetFiles && targetFiles.length > 0) {
     const results: ScannableWorkspaceFile[] = [];
+    const seen = new Set<string>();
     for (const target of targetFiles) {
       if (results.length >= maxFiles) break;
       const relFile = normalizeWorkspacePath(target);
+      if (seen.has(relFile)) continue;
       if (await workspace.exists(relFile)) {
+        seen.add(relFile);
         results.push({
           relFile,
           readContent: () => readWorkspaceTextSafe(workspace, relFile, maxBytes),
@@ -483,40 +495,86 @@ const CODE_SYNTAX_ONLY_SAST_RULES = new Set([
   "SAST_INSECURE_COOKIE",
 ]);
 
-function stripQuotedStringsAndInlineComments(line: string): string {
+function stripCommentsAndStrings(
+  line: string,
+  options: {
+    stripStrings: boolean;
+    allowHashComments: boolean;
+    inBlockComment: boolean;
+  }
+): { text: string; inBlockComment: boolean } {
   let out = "";
-  let quote: "'" | '"' | null = null;
+  let quote: "'" | '"' | "`" | null = null;
+  let templateExprDepth = 0;
+  let inBlock = options.inBlockComment;
 
   for (let i = 0; i < line.length; i += 1) {
     const ch = line[i];
     const next = line[i + 1];
 
+    if (inBlock) {
+      if (ch === "*" && next === "/") {
+        inBlock = false;
+        i += 1;
+      }
+      continue;
+    }
+
     if (quote) {
       if (ch === "\\" && i + 1 < line.length) {
+        if (!options.stripStrings) out += ch + next;
         i += 1;
+        continue;
+      }
+      if (quote === "`" && ch === "$" && next === "{") {
+        templateExprDepth += 1;
+        out += "${";
+        i += 1;
+        quote = null;
         continue;
       }
       if (ch === quote) {
         out += quote;
         quote = null;
+        continue;
+      }
+      if (!options.stripStrings) {
+        out += ch;
       }
       continue;
+    }
+
+    if (templateExprDepth > 0) {
+      if (ch === "{") {
+        templateExprDepth += 1;
+        out += ch;
+        continue;
+      }
+      if (ch === "}") {
+        templateExprDepth -= 1;
+        out += ch;
+        if (templateExprDepth === 0) {
+          quote = "`";
+        }
+        continue;
+      }
     }
 
     if (ch === "/" && next === "/") {
       break;
     }
 
+    if (options.allowHashComments && ch === "#") {
+      break;
+    }
+
     if (ch === "/" && next === "*") {
-      const endIdx = line.indexOf("*/", i + 2);
-      if (endIdx === -1) {
-        break;
-      }
-      i = endIdx + 1;
+      inBlock = true;
+      i += 1;
       continue;
     }
 
-    if (ch === "'" || ch === '"') {
+    if (ch === "'" || ch === '"' || ch === "`") {
       quote = ch;
       out += ch;
       continue;
@@ -525,7 +583,7 @@ function stripQuotedStringsAndInlineComments(line: string): string {
     out += ch;
   }
 
-  return out;
+  return { text: out, inBlockComment: inBlock };
 }
 
 export async function scanRepoSecrets(
@@ -652,34 +710,72 @@ export async function scanCodeVulnerabilities(
 
     const relFile = file.relFile;
     const inTestFile = isTestOrMockPath(relFile);
+    const allowHashComments = HASH_COMMENT_EXTENSIONS.has(ext);
     const lines = content.split(/\r?\n/);
+    let inBlockComment = false;
 
     for (let idx = 0; idx < lines.length; idx += 1) {
       const line = lines[idx];
       if (!line || line.length > MAX_LINE_LENGTH_FOR_REGEX) continue;
 
       const trimmed = line.trim();
-      if (
-        !trimmed ||
-        trimmed.startsWith("//") ||
-        trimmed.startsWith("#") ||
-        trimmed.startsWith("*") ||
-        trimmed.startsWith("/*") ||
-        /^regex\s*:\s*\//.test(trimmed)
-      ) {
+      if (!trimmed) continue;
+
+      if (ext !== ".html") {
+        const noCommentRes = stripCommentsAndStrings(line, {
+          stripStrings: false,
+          allowHashComments,
+          inBlockComment,
+        });
+        const codeOnlyRes = stripCommentsAndStrings(line, {
+          stripStrings: true,
+          allowHashComments,
+          inBlockComment,
+        });
+        inBlockComment = noCommentRes.inBlockComment;
+
+        const cleanedLine = noCommentRes.text.trim();
+        if (!cleanedLine || /^regex\s*:\s*\//.test(cleanedLine)) {
+          continue;
+        }
+
+        const lineNum = idx + 1;
+        for (const rule of SAST_RULES) {
+          const lineToTest = CODE_SYNTAX_ONLY_SAST_RULES.has(rule.ruleId)
+            ? codeOnlyRes.text
+            : noCommentRes.text;
+
+          if (rule.regex.test(lineToTest)) {
+            const effectiveSeverity: Severity = inTestFile ? "low" : rule.severity;
+            const snippet = maskAllSecretsInLine(line, false);
+
+            findings.push({
+              id: `${rule.ruleId}:${relFile}:${lineNum}`,
+              ruleId: rule.ruleId,
+              category: "sast",
+              severity: effectiveSeverity,
+              title: rule.title,
+              description: rule.description,
+              remediation: rule.remediation,
+              cweId: rule.cweId,
+              location: {
+                file: relFile,
+                lineStart: lineNum,
+                lineEnd: lineNum,
+              },
+              evidence: snippet,
+              patchable: true,
+            });
+          }
+        }
         continue;
       }
 
-      const codeOnlyLine =
-        ext !== ".html" ? stripQuotedStringsAndInlineComments(line) : line;
+      if (trimmed.startsWith("<!--")) continue;
 
       const lineNum = idx + 1;
       for (const rule of SAST_RULES) {
-        const lineToTest = CODE_SYNTAX_ONLY_SAST_RULES.has(rule.ruleId)
-          ? codeOnlyLine
-          : line;
-
-        if (rule.regex.test(lineToTest)) {
+        if (rule.regex.test(line)) {
           const effectiveSeverity: Severity = inTestFile ? "low" : rule.severity;
           const snippet = maskAllSecretsInLine(line, false);
 

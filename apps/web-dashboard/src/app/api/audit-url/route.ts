@@ -60,22 +60,28 @@ export async function POST(request: Request) {
     const disclaimers = [...audit.disclaimers];
 
     if (parsed.data.checkReputation) {
-      reputation = await checkUrlReputation(audit.finalUrl);
-      disclaimers.push(reputation.disclaimer);
+      try {
+        reputation = await checkUrlReputation(audit.finalUrl);
+        disclaimers.push(reputation.disclaimer);
 
-      if (reputation.reputation === "malicious") {
-        combinedFindings.push({
-          id: `REPUTATION_URL_MALICIOUS:${audit.finalUrl}`,
-          ruleId: "REPUTATION_URL_MALICIOUS",
-          category: "reputation",
-          severity: "critical",
-          title: "URL tercatat berbahaya di database ancaman publik",
-          description: `URL ${audit.finalUrl} terdeteksi berbahaya (${reputation.detectionsCount} deteksi) pada sumber threat intelligence.`,
-          remediation:
-            "Segera periksa apakah domain atau server disusupi, bersihkan file berbahaya, lalu ajukan peninjauan ulang.",
-          location: { url: audit.finalUrl },
-          patchable: false,
-        });
+        if (reputation.reputation === "malicious") {
+          combinedFindings.push({
+            id: `REPUTATION_URL_MALICIOUS:${audit.finalUrl}`,
+            ruleId: "REPUTATION_URL_MALICIOUS",
+            category: "reputation",
+            severity: "critical",
+            title: "URL tercatat berbahaya di database ancaman publik",
+            description: `URL ${audit.finalUrl} terdeteksi berbahaya (${reputation.detectionsCount} deteksi) pada sumber threat intelligence.`,
+            remediation:
+              "Segera periksa apakah domain atau server disusupi, bersihkan file berbahaya, lalu ajukan peninjauan ulang.",
+            location: { url: audit.finalUrl },
+            patchable: false,
+          });
+        }
+      } catch {
+        disclaimers.push(
+          "Pemeriksaan reputasi URL eksternal sedang tidak tersedia; hasil audit keamanan header, SSL, dan CORS tetap ditampilkan."
+        );
       }
     }
 

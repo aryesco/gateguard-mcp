@@ -9,25 +9,32 @@ import type { UrlAuditResult } from "@gateguard/core";
 import { apiJson, readJsonBodySafe } from "@/lib/apiUtils";
 import {
   AiConfigInputSchema,
-  buildValidatedAiConfig,
+  AiConfigValidationError,
+  buildValidatedAiConfigAsync,
   sanitizeSecretError,
 } from "@/lib/aiApiUtils";
 import { checkRateLimit, getClientIp, RATE_LIMIT_MAX_REQUESTS } from "@/lib/rateLimit";
 
 export const runtime = "nodejs";
 
+const MAX_CHAT_FILE_CONTEXT_CHARS = 12_000;
+
+const NonEmptyRecordSchema = z
+  .record(z.string(), z.unknown())
+  .refine((obj) => Object.keys(obj).length > 0, "Data laporan tidak boleh kosong.");
+
 const AnalyzeRequestSchema = z.discriminatedUnion("mode", [
   z.object({
     mode: z.literal("url"),
     aiConfig: AiConfigInputSchema,
     language: z.enum(["id", "en"]).optional().default("id"),
-    urlAudit: z.record(z.string(), z.unknown()),
+    urlAudit: NonEmptyRecordSchema,
   }),
   z.object({
     mode: z.literal("threat"),
     aiConfig: AiConfigInputSchema,
     language: z.enum(["id", "en"]).optional().default("id"),
-    threatReport: z.record(z.string(), z.unknown()),
+    threatReport: NonEmptyRecordSchema,
   }),
   z.object({
     mode: z.literal("chat"),
@@ -64,7 +71,7 @@ export async function POST(request: Request) {
   const userApiKey = parsed.data.aiConfig.apiKey;
 
   try {
-    const config = buildValidatedAiConfig(parsed.data.aiConfig);
+    const config = await buildValidatedAiConfigAsync(parsed.data.aiConfig);
 
     if (parsed.data.mode === "url") {
       const analysis = await analyzeUrlWithAi(
@@ -105,10 +112,17 @@ export async function POST(request: Request) {
       );
     }
     if (parsed.data.activeFilePath && parsed.data.activeFileContent) {
+      const rawContent = parsed.data.activeFileContent;
+      const isTruncated = rawContent.length > MAX_CHAT_FILE_CONTEXT_CHARS;
+      const sliced = isTruncated
+        ? `${rawContent.slice(0, MAX_CHAT_FILE_CONTEXT_CHARS)}\n/* [TRUNCATED: menampilkan ${MAX_CHAT_FILE_CONTEXT_CHARS} karakter pertama dari ${rawContent.length} karakter] */`
+        : rawContent;
       contextBlocks.push(
-        `FILE AKTIF (${parsed.data.activeFilePath}, secret telah disamarkan):\n\`\`\`\n${redactSecretsForLlm(parsed.data.activeFileContent.slice(0, 12_000))}\n\`\`\``
+        `FILE AKTIF (${parsed.data.activeFilePath}, secret telah disamarkan):\n\`\`\`\n${redactSecretsForLlm(sliced)}\n\`\`\``,
       );
     }
+
+    const safePrompt = redactSecretsForLlm(parsed.data.prompt);
 
     const chatRes = await completeChat(config, [
       {
@@ -122,8 +136,8 @@ export async function POST(request: Request) {
         role: "user",
         content:
           contextBlocks.length > 0
-            ? `${contextBlocks.join("\n\n")}\n\nPERTANYAAN / PERINTAH USER:\n${parsed.data.prompt}`
-            : parsed.data.prompt,
+            ? `${contextBlocks.join("\n\n")}\n\nPERTANYAAN / PERINTAH USER:\n${safePrompt}`
+            : safePrompt,
       },
     ]);
 
@@ -143,11 +157,12 @@ export async function POST(request: Request) {
       }
     );
   } catch (err) {
+    const status = err instanceof AiConfigValidationError ? 400 : 502;
     return apiJson(
       {
         error: sanitizeSecretError(err, "Analisis AI gagal dijalankan.", [userApiKey]),
       },
-      { status: 502 }
+      { status }
     );
   }
 }

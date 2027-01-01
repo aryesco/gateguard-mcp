@@ -1,5 +1,4 @@
 import fs from "node:fs/promises";
-import path from "node:path";
 import { assertWithinWorkspace } from "./guards.js";
 import { LocalFsWorkspace, resolveWorkspace } from "./localWorkspace.js";
 import type { Finding, Severity } from "./schema.js";
@@ -80,6 +79,7 @@ const DEFAULT_TIMEOUT_MS = 8000;
 const BATCH_CHUNK_SIZE = 100;
 const MAX_DETAIL_CONCURRENCY = 6;
 const MAX_MANIFEST_BYTES = 20 * 1024 * 1024; // 20 MB
+const MAX_OSV_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MB
 
 const SEVERITY_RANK: Record<Severity, number> = {
   info: 0,
@@ -88,6 +88,10 @@ const SEVERITY_RANK: Record<Severity, number> = {
   high: 3,
   critical: 4,
 };
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
 
 async function readManifestSafe(
   workspace: WorkspaceProvider,
@@ -106,8 +110,8 @@ async function readManifestSafe(
     }
 
     try {
-      const stat = await fs.stat(absPath);
-      if (!stat.isFile()) return null;
+      const stat = await fs.lstat(absPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) return null;
       if (stat.size > MAX_MANIFEST_BYTES) {
         warnings.push(`File manifes "${relativeName}" dilewati karena melebihi batas ukuran 20 MB.`);
         return null;
@@ -193,7 +197,7 @@ function collectLockV1Deps(
 ): void {
   if (depth > 20) return;
   for (const [depName, meta] of Object.entries(deps)) {
-    if (!meta || typeof meta !== "object") continue;
+    if (!isPlainRecord(meta)) continue;
     if (typeof meta.version === "string") {
       const parsed = parseNpmAliasSpec(depName, meta.version);
       if (parsed) {
@@ -206,8 +210,8 @@ function collectLockV1Deps(
         });
       }
     }
-    if (meta.dependencies && typeof meta.dependencies === "object") {
-      collectLockV1Deps(meta.dependencies, pkgMap, depth + 1);
+    if (isPlainRecord(meta.dependencies)) {
+      collectLockV1Deps(meta.dependencies as Record<string, LockV1Dependency>, pkgMap, depth + 1);
     }
   }
 }
@@ -228,9 +232,11 @@ async function parseNpmManifests(
         dependencies?: Record<string, LockV1Dependency>;
       };
 
-      if (raw.packages && typeof raw.packages === "object") {
+      if (isPlainRecord(raw.packages)) {
         for (const [pkgKey, meta] of Object.entries(raw.packages)) {
-          if (!pkgKey || !meta?.version || meta.link) continue;
+          if (!pkgKey || !isPlainRecord(meta) || typeof meta.version !== "string" || !meta.version || meta.link) {
+            continue;
+          }
           const idx = pkgKey.lastIndexOf("node_modules/");
           if (idx === -1) continue;
           const fallbackName = pkgKey.slice(idx + "node_modules/".length);
@@ -244,8 +250,8 @@ async function parseNpmManifests(
             manifestFile: "package-lock.json",
           });
         }
-      } else if (raw.dependencies && typeof raw.dependencies === "object") {
-        collectLockV1Deps(raw.dependencies, pkgMap, 0);
+      } else if (isPlainRecord(raw.dependencies)) {
+        collectLockV1Deps(raw.dependencies as Record<string, LockV1Dependency>, pkgMap, 0);
       }
     } catch {
       warnings.push("Gagal mem-parse package-lock.json (JSON tidak valid); mencoba fallback ke package.json.");
@@ -258,24 +264,25 @@ async function parseNpmManifests(
       manifests.push("package.json");
       try {
         const raw = JSON.parse(pkgJsonContent) as {
-          dependencies?: Record<string, string>;
-          devDependencies?: Record<string, string>;
+          dependencies?: unknown;
+          devDependencies?: unknown;
+          optionalDependencies?: unknown;
         };
-        const merged = {
-          ...(raw.dependencies ?? {}),
-          ...(raw.devDependencies ?? {}),
-        };
-        for (const [name, rawVer] of Object.entries(merged)) {
-          if (typeof rawVer !== "string") continue;
-          const parsed = parseNpmAliasSpec(name, rawVer);
-          if (!parsed) continue;
-          const key = `npm:${parsed.name}@${parsed.version}`;
-          pkgMap.set(key, {
-            name: parsed.name,
-            version: parsed.version,
-            ecosystem: "npm",
-            manifestFile: "package.json",
-          });
+        const sections = [raw.dependencies, raw.devDependencies, raw.optionalDependencies];
+        for (const section of sections) {
+          if (!isPlainRecord(section)) continue;
+          for (const [name, rawVer] of Object.entries(section)) {
+            if (typeof rawVer !== "string") continue;
+            const parsed = parseNpmAliasSpec(name, rawVer);
+            if (!parsed) continue;
+            const key = `npm:${parsed.name}@${parsed.version}`;
+            pkgMap.set(key, {
+              name: parsed.name,
+              version: parsed.version,
+              ecosystem: "npm",
+              manifestFile: "package.json",
+            });
+          }
         }
       } catch {
         warnings.push("Gagal mem-parse package.json (JSON tidak valid).");
@@ -530,16 +537,63 @@ function extractFixedVersion(vuln: OsvVulnMinimal, packageName: string): string 
   return undefined;
 }
 
-async function fetchWithTimeout(
+async function readJsonBounded<T>(res: Response, maxBytes: number): Promise<T> {
+  const declared = Number(res.headers?.get?.("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel?.().catch(() => {});
+    throw new Error(`Ukuran respons OSV.dev melebihi batas maksimal (${maxBytes} byte).`);
+  }
+
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Ukuran respons OSV.dev melebihi batas maksimal (${maxBytes} byte).`);
+      }
+      chunks.push(value);
+    }
+
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+    return JSON.parse(text) as T;
+  }
+
+  return (await res.json()) as T;
+}
+
+async function fetchJsonWithTimeout<T>(
   url: string,
   init: RequestInit,
   timeoutMs: number,
   fetchFn: FetchLike
-): Promise<Response> {
+): Promise<{ ok: true; data: T } | { ok: false; status: number }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetchFn(url, { ...init, signal: controller.signal });
+    const res = await fetchFn(url, {
+      ...init,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      return { ok: false, status: res.status };
+    }
+    const data = await readJsonBounded<T>(res, MAX_OSV_RESPONSE_BYTES);
+    return { ok: true, data };
   } finally {
     clearTimeout(timer);
   }
@@ -551,17 +605,13 @@ async function fetchVulnDetails(
   fetchFn: FetchLike
 ): Promise<OsvVulnMinimal> {
   try {
-    const res = await fetchWithTimeout(
+    const result = await fetchJsonWithTimeout<OsvVulnMinimal>(
       `https://api.osv.dev/v1/vulns/${encodeURIComponent(osvId)}`,
       { method: "GET", headers: { accept: "application/json" } },
       timeoutMs,
       fetchFn
     );
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return { id: osvId };
-    }
-    return (await res.json()) as OsvVulnMinimal;
+    return result.ok ? result.data : { id: osvId };
   } catch {
     return { id: osvId };
   }
@@ -646,7 +696,7 @@ export async function auditDependencies(
     };
 
     try {
-      const res = await fetchWithTimeout(
+      const res = await fetchJsonWithTimeout<OsvBatchResponse>(
         "https://api.osv.dev/v1/querybatch",
         {
           method: "POST",
@@ -658,13 +708,11 @@ export async function auditDependencies(
       );
 
       if (!res.ok) {
-        await res.body?.cancel().catch(() => {});
         warnings.push(`OSV.dev API mengembalikan HTTP ${res.status} pada batch ${Math.floor(i / BATCH_CHUNK_SIZE) + 1}.`);
         continue;
       }
 
-      const data = (await res.json()) as OsvBatchResponse;
-      const results = data.results ?? [];
+      const results = res.data.results ?? [];
 
       for (let idx = 0; idx < results.length; idx += 1) {
         const vulns = results[idx]?.vulns ?? [];
@@ -736,20 +784,20 @@ export async function auditDependencies(
 
     const displayId = cveIds[0] ?? minimal.id;
     findings.push({
-      id: `CVE:${dedupeKey}`,
+      id: `CVE:${dedupeKey}`.slice(0, 480),
       ruleId: "DEP_VULNERABLE_PACKAGE",
       category: "dependency_cve",
       severity,
-      title: `Library rentan: ${pkg.name}@${pkg.version} (${displayId})`,
-      description: `${summary} Referensi: ${advisoryUrl}`,
-      remediation: fixedVersion
+      title: `Library rentan: ${pkg.name}@${pkg.version} (${displayId})`.slice(0, 380),
+      description: `${summary} Referensi: ${advisoryUrl}`.slice(0, 3900),
+      remediation: (fixedVersion
         ? `Perbarui paket ${pkg.name} ke versi ${fixedVersion} atau lebih baru di ${pkg.manifestFile}.`
-        : `Periksa advisory resmi (${advisoryUrl}) dan perbarui atau ganti paket ${pkg.name}.`,
+        : `Periksa advisory resmi (${advisoryUrl}) dan perbarui atau ganti paket ${pkg.name}.`).slice(0, 3900),
       cveIds: cveIds.length > 0 ? cveIds : [minimal.id],
       location: {
         file: pkg.manifestFile,
       },
-      evidence: `${pkg.ecosystem} | ${pkg.name}@${pkg.version}${fixedVersion ? ` -> fix: ${fixedVersion}` : ""}`,
+      evidence: `${pkg.ecosystem} | ${pkg.name}@${pkg.version}${fixedVersion ? ` -> fix: ${fixedVersion}` : ""}`.slice(0, 950),
       patchable: true,
     });
   }

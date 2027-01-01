@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
-import type { FetchLike } from "./urlAuditor.js";
+import net from "node:net";
+import { isPrivateIp, type FetchLike } from "./urlAuditor.js";
 
 export type ThreatSourceStatus =
   | "malicious"
@@ -51,6 +52,7 @@ const SHA256_REGEX = /^[a-f0-9]{64}$/i;
 const DEFAULT_TIMEOUT_MS = 5000;
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 500;
+const MAX_INTEL_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MB
 
 const hashCache = new Map<
   string,
@@ -65,6 +67,23 @@ const HASH_DISCLAIMER =
   "Tidak ditemukan di database ancaman publik yang diperiksa bukan jaminan 100% bebas dari malware baru (zero-day).";
 const URL_DISCLAIMER =
   "Reputasi URL didasarkan pada daftar ancaman publik saat ini dan bukan jaminan mutlak keamanan situs.";
+
+function sanitizeIntelError(err: unknown, fallback: string, secrets: Array<string | undefined>): string {
+  let msg = err instanceof Error ? err.message : fallback;
+  for (const raw of secrets) {
+    const trimmed = raw?.trim();
+    if (trimmed && trimmed.length >= 6) {
+      msg = msg.split(trimmed).join("[REDACTED]");
+      const encoded = encodeURIComponent(trimmed);
+      if (encoded !== trimmed) {
+        msg = msg.split(encoded).join("[REDACTED]");
+      }
+    }
+  }
+  msg = msg.replace(/\s+/g, " ").trim();
+  if (!msg) return fallback;
+  return msg.length > 220 ? `${msg.slice(0, 217)}...` : msg;
+}
 
 function setBoundedMap<T>(
   map: Map<string, { expiresAt: number; result: T }>,
@@ -108,6 +127,43 @@ async function cancelResponseBody(res: Response): Promise<void> {
   }
 }
 
+async function readJsonBounded<T>(res: Response, maxBytes: number): Promise<T> {
+  const declared = Number(res.headers?.get?.("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await cancelResponseBody(res);
+    throw new Error(`Ukuran respons melebihi batas maksimal (${maxBytes} byte).`);
+  }
+
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Ukuran respons melebihi batas maksimal (${maxBytes} byte).`);
+      }
+      chunks.push(value);
+    }
+
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+    return JSON.parse(text) as T;
+  }
+
+  return (await res.json()) as T;
+}
+
 export function normalizeSha256(rawHash: string): string {
   const cleaned = rawHash.trim().toLowerCase();
   if (!SHA256_REGEX.test(cleaned)) {
@@ -147,21 +203,45 @@ function sanitizePublicUrlForLookup(rawUrl: string): string {
     throw new Error("URL dengan kredensial (username/password) tidak diizinkan dikirim ke layanan reputasi.");
   }
 
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (
+    !host ||
+    host === "localhost" ||
+    host === "metadata" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa") ||
+    (net.isIP(host) !== 0 && isPrivateIp(host))
+  ) {
+    throw new Error("URL lokal/privat tidak diizinkan dikirim ke layanan reputasi publik.");
+  }
+
   // Hapus fragment (#...) agar token sisi klien tidak ikut terkirim ke API eksternal
   parsed.hash = "";
   return parsed.toString();
 }
 
-async function fetchWithTimeout(
+async function fetchAndReadResponse<T>(
   url: string,
   init: RequestInit,
   timeoutMs: number,
   fetchFn: FetchLike
-): Promise<Response> {
+): Promise<{ status: number; ok: boolean; data?: T }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetchFn(url, { ...init, signal: controller.signal });
+    const res = await fetchFn(url, {
+      ...init,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      await cancelResponseBody(res);
+      return { status: res.status, ok: false };
+    }
+    const data = await readJsonBounded<T>(res, MAX_INTEL_RESPONSE_BYTES);
+    return { status: res.status, ok: true, data };
   } finally {
     clearTimeout(timer);
   }
@@ -183,7 +263,10 @@ async function queryMalwareBazaar(
     }
 
     const body = new URLSearchParams({ query: "get_info", hash: sha256 }).toString();
-    const res = await fetchWithTimeout(
+    const res = await fetchAndReadResponse<{
+      query_status?: string;
+      data?: Array<{ signature?: string | null }>;
+    }>(
       "https://mb-api.abuse.ch/api/v1/",
       { method: "POST", headers, body },
       timeoutMs,
@@ -191,22 +274,16 @@ async function queryMalwareBazaar(
     );
 
     if (res.status === 429) {
-      await cancelResponseBody(res);
       return { source: "malwarebazaar", status: "rate_limited", detail: "Kuota permintaan MalwareBazaar tercapai." };
     }
     if (res.status === 401 || res.status === 403) {
-      await cancelResponseBody(res);
       return { source: "malwarebazaar", status: "skipped_no_key", detail: "Membutuhkan ABUSECH_AUTH_KEY." };
     }
-    if (!res.ok) {
-      await cancelResponseBody(res);
+    if (!res.ok || !res.data) {
       return { source: "malwarebazaar", status: "error", detail: `HTTP ${res.status}` };
     }
 
-    const data = (await res.json()) as {
-      query_status?: string;
-      data?: Array<{ signature?: string | null }>;
-    };
+    const data = res.data;
 
     if (data.query_status === "ok" && Array.isArray(data.data) && data.data.length > 0) {
       return {
@@ -236,7 +313,7 @@ async function queryMalwareBazaar(
     return {
       source: "malwarebazaar",
       status: "error",
-      detail: err instanceof Error ? err.message : "Gagal menghubungi MalwareBazaar.",
+      detail: sanitizeIntelError(err, "Gagal menghubungi MalwareBazaar.", [authKey]),
     };
   }
 }
@@ -256,30 +333,7 @@ async function queryVirusTotalFile(
   }
 
   try {
-    const res = await fetchWithTimeout(
-      `https://www.virustotal.com/api/v3/files/${sha256}`,
-      {
-        method: "GET",
-        headers: { "x-apikey": apiKey, accept: "application/json" },
-      },
-      timeoutMs,
-      fetchFn
-    );
-
-    if (res.status === 404) {
-      await cancelResponseBody(res);
-      return { source: "virustotal", status: "not_found", detections: 0, detail: "Hash belum tercatat di VirusTotal." };
-    }
-    if (res.status === 429) {
-      await cancelResponseBody(res);
-      return { source: "virustotal", status: "rate_limited", detail: "Batas kuota free-tier VirusTotal tercapai (fallback aktif)." };
-    }
-    if (!res.ok) {
-      await cancelResponseBody(res);
-      return { source: "virustotal", status: "error", detail: `HTTP ${res.status}` };
-    }
-
-    const data = (await res.json()) as {
+    const res = await fetchAndReadResponse<{
       data?: {
         attributes?: {
           last_analysis_stats?: {
@@ -290,9 +344,27 @@ async function queryVirusTotalFile(
           };
         };
       };
-    };
+    }>(
+      `https://www.virustotal.com/api/v3/files/${sha256}`,
+      {
+        method: "GET",
+        headers: { "x-apikey": apiKey, accept: "application/json" },
+      },
+      timeoutMs,
+      fetchFn
+    );
 
-    const stats = data.data?.attributes?.last_analysis_stats;
+    if (res.status === 404) {
+      return { source: "virustotal", status: "not_found", detections: 0, detail: "Hash belum tercatat di VirusTotal." };
+    }
+    if (res.status === 429) {
+      return { source: "virustotal", status: "rate_limited", detail: "Batas kuota free-tier VirusTotal tercapai (fallback aktif)." };
+    }
+    if (!res.ok || !res.data) {
+      return { source: "virustotal", status: "error", detail: `HTTP ${res.status}` };
+    }
+
+    const stats = res.data.data?.attributes?.last_analysis_stats;
     const malicious = (stats?.malicious ?? 0) + (stats?.suspicious ?? 0);
     const total = malicious + (stats?.undetected ?? 0) + (stats?.harmless ?? 0);
 
@@ -317,7 +389,7 @@ async function queryVirusTotalFile(
     return {
       source: "virustotal",
       status: "error",
-      detail: err instanceof Error ? err.message : "Gagal menghubungi VirusTotal.",
+      detail: sanitizeIntelError(err, "Gagal menghubungi VirusTotal.", [apiKey]),
     };
   }
 }
@@ -338,7 +410,11 @@ async function queryUrlhaus(
     }
 
     const body = new URLSearchParams({ url }).toString();
-    const res = await fetchWithTimeout(
+    const res = await fetchAndReadResponse<{
+      query_status?: string;
+      threat?: string;
+      url_status?: string;
+    }>(
       "https://urlhaus-api.abuse.ch/v1/url/",
       { method: "POST", headers, body },
       timeoutMs,
@@ -346,23 +422,16 @@ async function queryUrlhaus(
     );
 
     if (res.status === 429) {
-      await cancelResponseBody(res);
       return { source: "urlhaus", status: "rate_limited", detail: "Kuota URLhaus tercapai." };
     }
     if (res.status === 401 || res.status === 403) {
-      await cancelResponseBody(res);
       return { source: "urlhaus", status: "skipped_no_key", detail: "Membutuhkan ABUSECH_AUTH_KEY." };
     }
-    if (!res.ok) {
-      await cancelResponseBody(res);
+    if (!res.ok || !res.data) {
       return { source: "urlhaus", status: "error", detail: `HTTP ${res.status}` };
     }
 
-    const data = (await res.json()) as {
-      query_status?: string;
-      threat?: string;
-      url_status?: string;
-    };
+    const data = res.data;
 
     if (data.query_status === "ok") {
       return {
@@ -392,7 +461,7 @@ async function queryUrlhaus(
     return {
       source: "urlhaus",
       status: "error",
-      detail: err instanceof Error ? err.message : "Gagal menghubungi URLhaus.",
+      detail: sanitizeIntelError(err, "Gagal menghubungi URLhaus.", [authKey]),
     };
   }
 }
@@ -413,30 +482,7 @@ async function queryVirusTotalUrl(
 
   try {
     const urlId = Buffer.from(url, "utf8").toString("base64url");
-    const res = await fetchWithTimeout(
-      `https://www.virustotal.com/api/v3/urls/${urlId}`,
-      {
-        method: "GET",
-        headers: { "x-apikey": apiKey, accept: "application/json" },
-      },
-      timeoutMs,
-      fetchFn
-    );
-
-    if (res.status === 404) {
-      await cancelResponseBody(res);
-      return { source: "virustotal", status: "not_found", detections: 0, detail: "URL belum tercatat di VirusTotal." };
-    }
-    if (res.status === 429) {
-      await cancelResponseBody(res);
-      return { source: "virustotal", status: "rate_limited", detail: "Batas kuota free-tier VirusTotal tercapai (fallback aktif)." };
-    }
-    if (!res.ok) {
-      await cancelResponseBody(res);
-      return { source: "virustotal", status: "error", detail: `HTTP ${res.status}` };
-    }
-
-    const data = (await res.json()) as {
+    const res = await fetchAndReadResponse<{
       data?: {
         attributes?: {
           last_analysis_stats?: {
@@ -447,9 +493,27 @@ async function queryVirusTotalUrl(
           };
         };
       };
-    };
+    }>(
+      `https://www.virustotal.com/api/v3/urls/${urlId}`,
+      {
+        method: "GET",
+        headers: { "x-apikey": apiKey, accept: "application/json" },
+      },
+      timeoutMs,
+      fetchFn
+    );
 
-    const stats = data.data?.attributes?.last_analysis_stats;
+    if (res.status === 404) {
+      return { source: "virustotal", status: "not_found", detections: 0, detail: "URL belum tercatat di VirusTotal." };
+    }
+    if (res.status === 429) {
+      return { source: "virustotal", status: "rate_limited", detail: "Batas kuota free-tier VirusTotal tercapai (fallback aktif)." };
+    }
+    if (!res.ok || !res.data) {
+      return { source: "virustotal", status: "error", detail: `HTTP ${res.status}` };
+    }
+
+    const stats = res.data.data?.attributes?.last_analysis_stats;
     const malicious = (stats?.malicious ?? 0) + (stats?.suspicious ?? 0);
     const total = malicious + (stats?.undetected ?? 0) + (stats?.harmless ?? 0);
 
@@ -474,7 +538,7 @@ async function queryVirusTotalUrl(
     return {
       source: "virustotal",
       status: "error",
-      detail: err instanceof Error ? err.message : "Gagal menghubungi VirusTotal.",
+      detail: sanitizeIntelError(err, "Gagal menghubungi VirusTotal.", [apiKey]),
     };
   }
 }
@@ -510,8 +574,8 @@ export async function checkFileHash(
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const fetchFn = options.fetchFn ?? fetch;
-  const vtKey = options.virusTotalApiKey ?? process.env.VIRUSTOTAL_API_KEY;
-  const abuseKey = options.abuseChAuthKey ?? process.env.ABUSECH_AUTH_KEY;
+  const vtKey = (options.virusTotalApiKey ?? process.env.VIRUSTOTAL_API_KEY)?.trim() || undefined;
+  const abuseKey = (options.abuseChAuthKey ?? process.env.ABUSECH_AUTH_KEY)?.trim() || undefined;
 
   const sourcesChecked = await Promise.all([
     queryMalwareBazaar(sha256, timeoutMs, fetchFn, abuseKey),
@@ -560,8 +624,8 @@ export async function checkUrlReputation(
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const fetchFn = options.fetchFn ?? fetch;
-  const vtKey = options.virusTotalApiKey ?? process.env.VIRUSTOTAL_API_KEY;
-  const abuseKey = options.abuseChAuthKey ?? process.env.ABUSECH_AUTH_KEY;
+  const vtKey = (options.virusTotalApiKey ?? process.env.VIRUSTOTAL_API_KEY)?.trim() || undefined;
+  const abuseKey = (options.abuseChAuthKey ?? process.env.ABUSECH_AUTH_KEY)?.trim() || undefined;
 
   const sourcesChecked = await Promise.all([
     queryUrlhaus(normalizedUrl, timeoutMs, fetchFn, abuseKey),

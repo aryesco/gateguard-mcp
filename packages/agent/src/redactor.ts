@@ -7,18 +7,29 @@ export interface RedactionResult {
 }
 
 const STANDALONE_SECRET_PATTERNS: RegExp[] = [
-  /-----BEGIN [A-Z0-9 ]{1,40}PRIVATE KEY-----[\s\S]{1,8000}?-----END [A-Z0-9 ]{1,40}PRIVATE KEY-----/g,
+  /-----BEGIN [A-Z0-9 ]{1,40}PRIVATE KEY-----[\s\S]{1,16000}?-----END [A-Z0-9 ]{1,40}PRIVATE KEY-----/g,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,255}\b/g,
   /\bgithub_pat_[A-Za-z0-9_]{20,255}\b/g,
   /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,120}\b/g,
   /\bAIza[0-9A-Za-z\-_]{30,45}\b/g,
-  /\bsk-(?:proj-|ant-)?[A-Za-z0-9\-_]{20,160}\b/g,
+  /\bsk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9\-_]{20,160}\b/g,
+  /\bgsk_[A-Za-z0-9]{20,160}\b/g,
+  /\bhf_[A-Za-z0-9]{20,160}\b/g,
+  /\bnpm_[A-Za-z0-9]{20,160}\b/g,
+  /\bSG\.[A-Za-z0-9_\-]{16,64}\.[A-Za-z0-9_\-]{16,128}\b/g,
   /\bxox[baprs]-[0-9A-Za-z-]{10,120}\b/g,
+  /\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b/g,
 ];
+
+const CONNECTION_URI_PASSWORD_PATTERN =
+  /((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^:\s"'`@\/]{1,80}:)([^@\s"'`]{6,200})(@)/gi;
 
 const ASSIGNMENT_SECRET_PATTERN =
   /((?:api[_-]?key|secret[_-]?key|client[_-]?secret|password|passwd|access[_-]?token|auth[_-]?token|private[_-]?key|jwt[_-]?secret)\s*[:=]\s*["'`])([^"'`\r\n]{8,200})(["'`])/gi;
+
+const UNQUOTED_ENV_SECRET_PATTERN =
+  /((?:^|\n)[ \t]*(?:export[ \t]+)?[A-Z0-9_]*?(?:API_KEY|SECRET_KEY|CLIENT_SECRET|PASSWORD|PASSWD|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|JWT_SECRET|SIGNING_SECRET|WEBHOOK_SECRET)[ \t]*[:=][ \t]*)([^\s"'`#;,(){}[\]]{8,200})/g;
 
 function isPlaceholderLike(value: string): boolean {
   const lower = value.toLowerCase().trim();
@@ -32,7 +43,10 @@ function isPlaceholderLike(value: string): boolean {
     lower.includes("dummy") ||
     lower.includes("xxxx") ||
     lower.startsWith("${") ||
-    lower.startsWith("<")
+    lower.startsWith("<") ||
+    lower.startsWith("process.env.") ||
+    lower.startsWith("import.meta.") ||
+    lower.startsWith("os.environ")
   );
 }
 
@@ -48,8 +62,11 @@ export function redactWithPlaceholders(text: string): RedactionResult {
   const getToken = (raw: string): string => {
     const existing = valueToToken.get(raw);
     if (existing) return existing;
-    counter += 1;
-    const token = `__GG_SECRET_${counter}__`;
+    let token = "";
+    do {
+      counter += 1;
+      token = `__GG_SECRET_${counter}__`;
+    } while (text.includes(token) || Object.prototype.hasOwnProperty.call(placeholders, token));
     valueToToken.set(raw, token);
     placeholders[token] = raw;
     return token;
@@ -60,10 +77,19 @@ export function redactWithPlaceholders(text: string): RedactionResult {
   for (const pattern of STANDALONE_SECRET_PATTERNS) {
     pattern.lastIndex = 0;
     redacted = redacted.replace(pattern, (match) => {
-      if (isPlaceholderLike(match)) return match;
+      if (match.startsWith("__GG_SECRET_")) return match;
       return getToken(match);
     });
   }
+
+  CONNECTION_URI_PASSWORD_PATTERN.lastIndex = 0;
+  redacted = redacted.replace(
+    CONNECTION_URI_PASSWORD_PATTERN,
+    (full, prefix: string, passVal: string, suffix: string) => {
+      if (isPlaceholderLike(passVal)) return full;
+      return `${prefix}${getToken(passVal)}${suffix}`;
+    }
+  );
 
   ASSIGNMENT_SECRET_PATTERN.lastIndex = 0;
   redacted = redacted.replace(
@@ -74,9 +100,18 @@ export function redactWithPlaceholders(text: string): RedactionResult {
     }
   );
 
+  UNQUOTED_ENV_SECRET_PATTERN.lastIndex = 0;
+  redacted = redacted.replace(
+    UNQUOTED_ENV_SECRET_PATTERN,
+    (full, prefix: string, secretVal: string) => {
+      if (isPlaceholderLike(secretVal)) return full;
+      return `${prefix}${getToken(secretVal)}`;
+    }
+  );
+
   return {
     redactedText: redacted,
-    redactedCount: counter,
+    redactedCount: Object.keys(placeholders).length,
     placeholders,
   };
 }
@@ -85,13 +120,10 @@ export function restorePlaceholders(
   text: string,
   placeholders: Record<string, string>
 ): string {
-  let restored = text;
-  for (const [token, rawValue] of Object.entries(placeholders)) {
-    if (restored.includes(token)) {
-      restored = restored.split(token).join(rawValue);
-    }
-  }
-  return restored;
+  if (Object.keys(placeholders).length === 0) return text;
+  return text.replace(/__GG_SECRET_\d+__/g, (token) =>
+    Object.prototype.hasOwnProperty.call(placeholders, token) ? placeholders[token] : token
+  );
 }
 
 /**
@@ -99,14 +131,15 @@ export function restorePlaceholders(
  */
 export function redactSecretsForLlm(text: string): string {
   const { redactedText, placeholders } = redactWithPlaceholders(text);
-  let masked = redactedText;
-  for (const [token, rawValue] of Object.entries(placeholders)) {
-    const replacement = rawValue.includes("PRIVATE KEY")
+  if (Object.keys(placeholders).length === 0) return redactedText;
+
+  return redactedText.replace(/__GG_SECRET_\d+__/g, (token) => {
+    if (!Object.prototype.hasOwnProperty.call(placeholders, token)) return token;
+    const rawValue = placeholders[token];
+    return rawValue.includes("PRIVATE KEY")
       ? "[REDACTED_PRIVATE_KEY]"
       : maskSecret(rawValue);
-    masked = masked.split(token).join(replacement);
-  }
-  return masked;
+  });
 }
 
 export interface CodeSlice {
@@ -124,8 +157,12 @@ export function sliceCodeContext(
   maxChars = 6000
 ): CodeSlice {
   const lines = content.replace(/\r\n/g, "\n").split("\n");
-  const safeStart = Math.max(1, lineStart - paddingLines);
-  const safeEnd = Math.min(lines.length, Math.max(lineStart, lineEnd) + paddingLines);
+  const totalLines = Math.max(1, lines.length);
+  const clampedStart = Math.min(totalLines, Math.max(1, Math.floor(lineStart)));
+  const clampedEnd = Math.min(totalLines, Math.max(clampedStart, Math.floor(lineEnd)));
+
+  const safeStart = Math.max(1, clampedStart - paddingLines);
+  const safeEnd = Math.min(totalLines, clampedEnd + paddingLines);
 
   const rawLines: string[] = [];
   const numberedLines: string[] = [];

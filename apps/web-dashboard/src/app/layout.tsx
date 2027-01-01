@@ -20,7 +20,7 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "GateGuard — AI Security Workbench & Pre-Release Auditor",
+  title: "GateGuard \u2014 AI Security Workbench & Pre-Release Auditor",
   description:
     "BYOK AI security workbench with Monaco Editor, passive URL auditor, SHA-256 threat checker, and Local MCP report visualizer.",
 };

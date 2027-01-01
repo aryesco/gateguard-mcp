@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -92,9 +92,22 @@ export function UrlAiInsightsSection({
   const [error, setError] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<UrlAiAnalysisResponse | null>(null);
   const [analyzedUrl, setAnalyzedUrl] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const targetUrl = audit.finalUrl ?? null;
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setLoading(false);
+    setError(null);
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [targetUrl]);
 
   const surface = audit.surface;
-  const activeAnalysis = analyzedUrl === audit.finalUrl ? analysis : null;
+  const activeAnalysis = analyzedUrl === targetUrl ? analysis : null;
 
   const handleAnalyze = async () => {
     const aiConfig = getRequestConfig();
@@ -103,12 +116,17 @@ export function UrlAiInsightsSection({
       return;
     }
 
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setError(null);
     try {
       const res = await fetch("/api/ai/analyze", {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           mode: "url",
           aiConfig,
@@ -116,19 +134,25 @@ export function UrlAiInsightsSection({
           urlAudit: audit,
         }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         analysis?: UrlAiAnalysisResponse;
         error?: string;
       };
+      if (controller.signal.aborted) return;
       if (!res.ok || !data.analysis) {
-        throw new Error(data.error ?? "Analisis AI gagal dijalankan.");
+        throw new Error(data.error ?? `Analisis AI gagal dijalankan (HTTP ${res.status}).`);
       }
       setAnalysis(data.analysis);
-      setAnalyzedUrl(audit.finalUrl ?? null);
+      setAnalyzedUrl(targetUrl);
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : "Gagal menjalankan analisis AI.");
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -139,7 +163,7 @@ export function UrlAiInsightsSection({
 
   return (
     <section className="flex flex-col gap-4" aria-label="Passive surface & AI security analysis">
-      {/* Passive Surface Summary (dari Fase 1.4) */}
+      {/* Passive Surface Summary */}
       {surface && (
         <article className="bg-surface-container border border-outline-variant rounded-[10px] p-4 md:p-5 shadow-sm dark:shadow-none flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -182,7 +206,7 @@ export function UrlAiInsightsSection({
                 <span>External Scripts / Forms</span>
               </div>
               <div className="font-medium text-on-surface">
-                {surface.externalScripts.length} ext ({missingSriCount} no SRI) ·{" "}
+                {surface.externalScripts.length} ext ({missingSriCount} no SRI) &middot;{" "}
                 {surface.formsCount} form
               </div>
             </div>
@@ -269,7 +293,7 @@ export function UrlAiInsightsSection({
                 Overall Risk: {activeAnalysis.overallRisk}
               </span>
               <span className="font-mono text-[11px] text-on-surface-variant">
-                {activeAnalysis.provider} · {activeAnalysis.model}
+                {activeAnalysis.provider} &middot; {activeAnalysis.model}
               </span>
             </div>
 
@@ -301,6 +325,11 @@ export function UrlAiInsightsSection({
                         </span>
                       </div>
                       <p className="text-[12px] text-on-surface-variant">{sc.description}</p>
+                      {sc.evidence && (
+                        <code className="mt-1 block px-2 py-1 rounded-[5px] bg-surface-container font-mono text-[10px] text-on-surface overflow-x-auto">
+                          {sc.evidence}
+                        </code>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -364,8 +393,21 @@ export function ThreatAiInsightsSection({
   const [error, setError] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<ThreatAiAnalysisResponse | null>(null);
   const [analyzedHash, setAnalyzedHash] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const activeAnalysis = analyzedHash === report.sha256 ? analysis : null;
+  const targetHash = report.sha256 ?? null;
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setLoading(false);
+    setError(null);
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [targetHash]);
+
+  const activeAnalysis = analyzedHash === targetHash ? analysis : null;
 
   const handleAnalyze = async () => {
     const aiConfig = getRequestConfig();
@@ -374,12 +416,17 @@ export function ThreatAiInsightsSection({
       return;
     }
 
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setError(null);
     try {
       const res = await fetch("/api/ai/analyze", {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           mode: "threat",
           aiConfig,
@@ -387,19 +434,25 @@ export function ThreatAiInsightsSection({
           threatReport: report,
         }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         analysis?: ThreatAiAnalysisResponse;
         error?: string;
       };
+      if (controller.signal.aborted) return;
       if (!res.ok || !data.analysis) {
-        throw new Error(data.error ?? "Analisis AI gagal dijalankan.");
+        throw new Error(data.error ?? `Analisis AI gagal dijalankan (HTTP ${res.status}).`);
       }
       setAnalysis(data.analysis);
-      setAnalyzedHash(report.sha256 ?? null);
+      setAnalyzedHash(targetHash);
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : "Gagal menjalankan analisis AI.");
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -471,17 +524,30 @@ export function ThreatAiInsightsSection({
                 )}
                 {activeAnalysis.safeToExecute
                   ? "Relatively Safe (tetap verifikasi sumber)"
-                  : "Do Not Execute — Isolasi File"}
+                  : "Do Not Execute ? Isolasi File"}
               </span>
             </div>
             <span className="font-mono text-[11px] text-on-surface-variant">
-              {activeAnalysis.provider} · {activeAnalysis.model}
+              {activeAnalysis.provider} &middot; {activeAnalysis.model}
             </span>
           </div>
 
           <p className="text-[13px] text-on-surface leading-relaxed">
             {activeAnalysis.verdictSummary}
           </p>
+
+          {activeAnalysis.keyIndicators.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {activeAnalysis.keyIndicators.map((ind, idx) => (
+                <span
+                  key={idx}
+                  className="px-2 py-0.5 rounded-[5px] bg-surface border border-outline-variant font-mono text-[11px] text-on-surface-variant"
+                >
+                  {ind}
+                </span>
+              ))}
+            </div>
+          )}
 
           {activeAnalysis.recommendedActions.length > 0 && (
             <ul className="list-disc pl-5 flex flex-col gap-1 text-[12px] text-on-surface-variant">

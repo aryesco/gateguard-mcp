@@ -1,7 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import {
   AlertTriangle,
   Bot,
@@ -33,6 +33,7 @@ import {
   extractZipToFiles,
   type GithubRepoContext,
   type WorkspaceFinding,
+  type WorkspaceGrade,
   type WorkspacePatchResponse,
   type WorkspaceScanResponse,
 } from "@/lib/workspaceClient";
@@ -60,6 +61,39 @@ interface PendingPatchReview {
 interface ChatMessage {
   role: "user" | "assistant";
   content: string;
+}
+
+const SEVERITY_PENALTY = {
+  critical: 25,
+  high: 15,
+  medium: 7,
+  low: 2,
+  info: 0,
+} as const;
+
+function recomputeClientScore(findings: WorkspaceFinding[]): {
+  score: number;
+  grade: WorkspaceGrade;
+  summary: WorkspaceScanResponse["summary"];
+} {
+  const summary = { critical: 0, high: 0, medium: 0, low: 0, info: 0, total: findings.length };
+  let penalty = 0;
+  for (const f of findings) {
+    summary[f.severity] += 1;
+    penalty += SEVERITY_PENALTY[f.severity];
+  }
+  const score = Math.max(0, 100 - penalty);
+  const grade: WorkspaceGrade =
+    score >= 90 ? "A" : score >= 80 ? "B" : score >= 65 ? "C" : score >= 50 ? "D" : "F";
+  return { score, grade, summary };
+}
+
+function isSafeHttpsUrl(raw: string): boolean {
+  try {
+    return new URL(raw).protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 function severityPillClass(sev: string): string {
@@ -97,6 +131,7 @@ export function WorkspaceWorkbenchView() {
   const [activeFile, setActiveFile] = useState<string>("src/config/payments.ts");
   const [fileQuery, setFileQuery] = useState("");
   const [focusLine, setFocusLine] = useState<number | null>(null);
+  const [focusNonce, setFocusNonce] = useState(0);
   const [editorMode, setEditorMode] = useState<"editor" | "diff">("editor");
 
   // Import state (GitHub / ZIP)
@@ -139,6 +174,43 @@ export function WorkspaceWorkbenchView() {
     text: string;
   } | null>(null);
 
+  // Epoch & AbortController guards untuk mencegah stale response lintas workspace
+  const workspaceEpochRef = useRef(0);
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const patchAbortRef = useRef<AbortController | null>(null);
+  const importAbortRef = useRef<AbortController | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+
+  const abortAllWorkspaceRequests = () => {
+    scanAbortRef.current?.abort();
+    scanAbortRef.current = null;
+    patchAbortRef.current?.abort();
+    patchAbortRef.current = null;
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setScanning(false);
+    setPatchingFindingId(null);
+    setChatLoading(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      scanAbortRef.current?.abort();
+      patchAbortRef.current?.abort();
+      importAbortRef.current?.abort();
+      chatAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!prModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPrModalOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [prModalOpen]);
+
   const fileList = useMemo(() => {
     const q = fileQuery.trim().toLowerCase();
     return Object.keys(files)
@@ -178,20 +250,32 @@ export function WorkspaceWorkbenchView() {
     nextLabel: string,
     ghMeta: GithubRepoContext | null
   ) => {
+    workspaceEpochRef.current += 1;
+    abortAllWorkspaceRequests();
+
     const sorted = Object.keys(nextFiles).sort((a, b) => a.localeCompare(b));
     setFiles(nextFiles);
     setOriginalFiles({ ...nextFiles });
     setRootLabel(nextLabel);
     setGithubContext(ghMeta);
+    if (!ghMeta) {
+      // Hapus GitHub PAT dari state bila beralih ke workspace non-GitHub
+      setGhTokenInput("");
+    }
     setActiveFile(sorted[0] ?? "");
     setScanResult(null);
     setPendingPatch(null);
+    setChatMessages([]);
     setEditorMode("editor");
     setFocusLine(null);
     setPrResult(null);
+    setPrModalOpen(false);
   };
 
   const handleLoadDemo = () => {
+    importAbortRef.current?.abort();
+    importAbortRef.current = null;
+    setImporting(false);
     loadWorkspaceFiles({ ...DEMO_WORKSPACE_FILES }, "demo-vulnerable-shop", null);
     setImportPanelOpen(false);
     setStatusNotice({
@@ -205,6 +289,8 @@ export function WorkspaceWorkbenchView() {
     e.target.value = "";
     if (!file) return;
 
+    importAbortRef.current?.abort();
+    importAbortRef.current = null;
     setImporting(true);
     setStatusNotice(null);
     try {
@@ -230,12 +316,17 @@ export function WorkspaceWorkbenchView() {
     e.preventDefault();
     if (!ghUrlInput.trim()) return;
 
+    importAbortRef.current?.abort();
+    const controller = new AbortController();
+    importAbortRef.current = controller;
+
     setImporting(true);
     setStatusNotice(null);
     try {
       const res = await fetch("/api/workspace/github", {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           action: "import",
           repoUrl: ghUrlInput.trim(),
@@ -243,7 +334,7 @@ export function WorkspaceWorkbenchView() {
           token: ghTokenInput.trim() || undefined,
         }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         owner?: string;
         repo?: string;
         fullName?: string;
@@ -254,8 +345,9 @@ export function WorkspaceWorkbenchView() {
         skippedCount?: number;
         error?: string;
       };
+      if (controller.signal.aborted) return;
       if (!res.ok || !data.files || Object.keys(data.files).length === 0) {
-        throw new Error(data.error ?? "Gagal mengimpor repositori GitHub.");
+        throw new Error(data.error ?? `Gagal mengimpor repositori GitHub (HTTP ${res.status}).`);
       }
 
       loadWorkspaceFiles(data.files, `github:${data.fullName ?? ghUrlInput.trim()}`, {
@@ -271,12 +363,17 @@ export function WorkspaceWorkbenchView() {
         text: `Berhasil mengimpor ${data.importedCount ?? Object.keys(data.files).length} file dari ${data.fullName} (branch ${data.branch}).`,
       });
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (controller.signal.aborted) return;
       setStatusNotice({
         type: "error",
         text: err instanceof Error ? err.message : "Import GitHub gagal.",
       });
     } finally {
-      setImporting(false);
+      if (importAbortRef.current === controller) {
+        importAbortRef.current = null;
+        setImporting(false);
+      }
     }
   };
 
@@ -293,12 +390,18 @@ export function WorkspaceWorkbenchView() {
       return;
     }
 
+    scanAbortRef.current?.abort();
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+    const epoch = workspaceEpochRef.current;
+
     setScanning(true);
     setStatusNotice(null);
     try {
       const res = await fetch("/api/workspace/scan", {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           rootLabel,
           files,
@@ -309,9 +412,12 @@ export function WorkspaceWorkbenchView() {
           aiConfig: aiConfig ?? null,
         }),
       });
-      const data = (await res.json()) as WorkspaceScanResponse & { error?: string };
+      const data = (await res.json().catch(() => ({}))) as WorkspaceScanResponse & {
+        error?: string;
+      };
+      if (controller.signal.aborted || workspaceEpochRef.current !== epoch) return;
       if (!res.ok || !Array.isArray(data.findings)) {
-        throw new Error(data.error ?? "Pemindaian gagal dijalankan.");
+        throw new Error(data.error ?? `Pemindaian gagal dijalankan (HTTP ${res.status}).`);
       }
 
       setScanResult(data);
@@ -320,16 +426,21 @@ export function WorkspaceWorkbenchView() {
         type: data.findings.length === 0 ? "success" : "info",
         text:
           data.findings.length === 0
-            ? `Audit selesai — Skor ${data.score}/100 (Grade ${data.grade}). Tidak ada temuan tersisa.`
-            : `Audit selesai — Skor ${data.score}/100 (Grade ${data.grade}), ditemukan ${data.findings.length} temuan${data.filteredFalsePositiveIds.length > 0 ? ` (${data.filteredFalsePositiveIds.length} false positive disaring AI)` : ""}.`,
+            ? `Audit selesai ? Skor ${data.score}/100 (Grade ${data.grade}). Tidak ada temuan tersisa.`
+            : `Audit selesai ? Skor ${data.score}/100 (Grade ${data.grade}), ditemukan ${data.findings.length} temuan${data.filteredFalsePositiveIds.length > 0 ? ` (${data.filteredFalsePositiveIds.length} false positive disaring AI)` : ""}.`,
       });
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (controller.signal.aborted || workspaceEpochRef.current !== epoch) return;
       setStatusNotice({
         type: "error",
         text: err instanceof Error ? err.message : "Pemindaian gagal.",
       });
     } finally {
-      setScanning(false);
+      if (scanAbortRef.current === controller) {
+        scanAbortRef.current = null;
+        setScanning(false);
+      }
     }
   };
 
@@ -341,12 +452,18 @@ export function WorkspaceWorkbenchView() {
     }
     if (!finding.location?.file) return;
 
+    patchAbortRef.current?.abort();
+    const controller = new AbortController();
+    patchAbortRef.current = controller;
+    const epoch = workspaceEpochRef.current;
+
     setPatchingFindingId(finding.id);
     setStatusNotice(null);
     try {
       const res = await fetch("/api/workspace/patch", {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           rootLabel,
           files,
@@ -356,9 +473,12 @@ export function WorkspaceWorkbenchView() {
           language: settings.language,
         }),
       });
-      const data = (await res.json()) as WorkspacePatchResponse & { error?: string };
+      const data = (await res.json().catch(() => ({}))) as WorkspacePatchResponse & {
+        error?: string;
+      };
+      if (controller.signal.aborted || workspaceEpochRef.current !== epoch) return;
       if (!res.ok) {
-        throw new Error(data.error ?? "AI gagal membuat patch.");
+        throw new Error(data.error ?? `AI gagal membuat patch (HTTP ${res.status}).`);
       }
       if (data.status === "rejected") {
         throw new Error(
@@ -378,29 +498,42 @@ export function WorkspaceWorkbenchView() {
         text: `Patch AI siap ditinjau di Diff Viewer (${data.attempts}x percobaan${data.verifiedClean ? ", terverifikasi bersih saat re-scan" : ""}).`,
       });
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (controller.signal.aborted || workspaceEpochRef.current !== epoch) return;
       setStatusNotice({
         type: "error",
         text: err instanceof Error ? err.message : "Gagal membuat patch AI.",
       });
     } finally {
-      setPatchingFindingId(null);
+      if (patchAbortRef.current === controller) {
+        patchAbortRef.current = null;
+        setPatchingFindingId(null);
+      }
     }
   };
 
   const handleAcceptPatch = () => {
     if (!pendingPatch) return;
     const { filePath, modifiedContent } = pendingPatch.patch;
+    const patchedFindingId = pendingPatch.findingId;
     setFiles((prev) => ({ ...prev, [filePath]: modifiedContent }));
     setScanResult((prev) => {
       if (!prev) return prev;
-      const remaining = prev.findings.filter((f) => f.id !== pendingPatch.findingId);
-      return { ...prev, findings: remaining };
+      const remaining = prev.findings.filter((f) => f.id !== patchedFindingId);
+      const recomputed = recomputeClientScore(remaining);
+      return {
+        ...prev,
+        findings: remaining,
+        score: recomputed.score,
+        grade: recomputed.grade,
+        summary: recomputed.summary,
+      };
     });
     setPendingPatch(null);
     setEditorMode("editor");
     setStatusNotice({
       type: "success",
-      text: `Patch diterapkan ke "${filePath}". Anda bisa re-scan ulang atau ekspor ZIP / GitHub PR.`,
+      text: `Patch diterapkan ke "${filePath}". Jalankan Run Security Audit ulang untuk verifikasi penuh atau ekspor ZIP / GitHub PR.`,
     });
   };
 
@@ -410,8 +543,11 @@ export function WorkspaceWorkbenchView() {
   };
 
   const handleRevertActiveFile = () => {
-    if (!(activeFile in originalFiles)) return;
+    if (!Object.prototype.hasOwnProperty.call(originalFiles, activeFile)) return;
     setFiles((prev) => ({ ...prev, [activeFile]: originalFiles[activeFile] }));
+    if (pendingPatch && pendingPatch.patch.filePath === activeFile) {
+      setPendingPatch(null);
+    }
     setEditorMode("editor");
     setStatusNotice({
       type: "info",
@@ -420,6 +556,7 @@ export function WorkspaceWorkbenchView() {
   };
 
   const handleDownloadZip = () => {
+    if (Object.keys(files).length === 0) return;
     const blob = createPatchedZipBlob(files);
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -429,7 +566,7 @@ export function WorkspaceWorkbenchView() {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleCreateGithubPr = async (e: FormEvent) => {
@@ -453,7 +590,7 @@ export function WorkspaceWorkbenchView() {
           changes: modifiedPaths.map((p) => ({ path: p, content: files[p] ?? "" })),
         }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         prUrl?: string;
         prNumber?: number;
@@ -461,7 +598,7 @@ export function WorkspaceWorkbenchView() {
         error?: string;
       };
       if (!res.ok || !data.prUrl) {
-        throw new Error(data.error ?? "Gagal membuat Pull Request di GitHub.");
+        throw new Error(data.error ?? `Gagal membuat Pull Request di GitHub (HTTP ${res.status}).`);
       }
 
       setPrResult({
@@ -469,6 +606,8 @@ export function WorkspaceWorkbenchView() {
         number: data.prNumber ?? 0,
         branch: data.branchName ?? "",
       });
+      // Kosongkan PAT dari memori setelah PR berhasil dibuat
+      setGhTokenInput("");
       setStatusNotice({
         type: "success",
         text: `Pull Request #${data.prNumber} berhasil dibuat di branch ${data.branchName}.`,
@@ -493,6 +632,11 @@ export function WorkspaceWorkbenchView() {
       return;
     }
 
+    chatAbortRef.current?.abort();
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+    const epoch = workspaceEpochRef.current;
+
     setChatMessages((prev) => [...prev, { role: "user", content: prompt }]);
     if (!promptOverride) setChatInput("");
     setChatLoading(true);
@@ -511,6 +655,7 @@ export function WorkspaceWorkbenchView() {
       const res = await fetch("/api/ai/analyze", {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           mode: "chat",
           aiConfig,
@@ -521,12 +666,15 @@ export function WorkspaceWorkbenchView() {
           findingsSummary: summaryText,
         }),
       });
-      const data = (await res.json()) as { reply?: string; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { reply?: string; error?: string };
+      if (controller.signal.aborted || workspaceEpochRef.current !== epoch) return;
       if (!res.ok || !data.reply) {
-        throw new Error(data.error ?? "AI gagal menjawab.");
+        throw new Error(data.error ?? `AI gagal menjawab (HTTP ${res.status}).`);
       }
       setChatMessages((prev) => [...prev, { role: "assistant", content: data.reply! }]);
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (controller.signal.aborted || workspaceEpochRef.current !== epoch) return;
       setChatMessages((prev) => [
         ...prev,
         {
@@ -535,7 +683,10 @@ export function WorkspaceWorkbenchView() {
         },
       ]);
     } finally {
-      setChatLoading(false);
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null;
+        setChatLoading(false);
+      }
     }
   };
 
@@ -648,8 +799,9 @@ export function WorkspaceWorkbenchView() {
 
             <button
               type="button"
+              disabled={Object.keys(files).length === 0}
               onClick={handleDownloadZip}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-outline-variant bg-surface text-on-surface text-[12px] font-medium hover:bg-surface-container-high cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-outline-variant bg-surface text-on-surface text-[12px] font-medium hover:bg-surface-container-high disabled:opacity-50 cursor-pointer"
             >
               <Download size={13} aria-hidden="true" />
               <span>
@@ -958,12 +1110,16 @@ export function WorkspaceWorkbenchView() {
                 }
                 findings={scanResult?.findings ?? []}
                 focusLine={focusLine}
-                onChange={(nextVal) =>
+                focusNonce={focusNonce}
+                onChange={(nextVal) => {
                   setFiles((prev) => ({
                     ...prev,
                     [activeFile]: nextVal,
-                  }))
-                }
+                  }));
+                  if (pendingPatch && pendingPatch.patch.filePath === activeFile) {
+                    setPendingPatch(null);
+                  }
+                }}
               />
             ) : (
               <div className="h-full flex items-center justify-center text-[13px] text-on-surface-variant">
@@ -1037,8 +1193,8 @@ export function WorkspaceWorkbenchView() {
                           Score: {scanResult.score} / 100
                         </div>
                         <div className="font-mono text-[11px] text-on-surface-variant">
-                          C:{scanResult.summary.critical} · H:{scanResult.summary.high} · M:
-                          {scanResult.summary.medium} · L:{scanResult.summary.low}
+                          C:{scanResult.summary.critical} &middot; H:{scanResult.summary.high}{" "}
+                          &middot; M:{scanResult.summary.medium} &middot; L:{scanResult.summary.low}
                         </div>
                       </div>
                     </div>
@@ -1072,7 +1228,10 @@ export function WorkspaceWorkbenchView() {
                     <div className="flex flex-col gap-2">
                       {scanResult.findings.map((finding) => {
                         const isPatching = patchingFindingId === finding.id;
-                        const hasFile = Boolean(finding.location?.file && files[finding.location.file]);
+                        const fileTarget = finding.location?.file;
+                        const hasFile = Boolean(
+                          fileTarget && Object.prototype.hasOwnProperty.call(files, fileTarget)
+                        );
 
                         return (
                           <article
@@ -1083,10 +1242,11 @@ export function WorkspaceWorkbenchView() {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  if (finding.location?.file && files[finding.location.file]) {
-                                    setActiveFile(finding.location.file);
+                                  if (fileTarget && hasFile) {
+                                    setActiveFile(fileTarget);
                                     setEditorMode("editor");
-                                    setFocusLine(finding.location.lineStart ?? 1);
+                                    setFocusLine(finding.location?.lineStart ?? 1);
+                                    setFocusNonce((n) => n + 1);
                                   }
                                 }}
                                 className="text-left flex-1 min-w-0 cursor-pointer"
@@ -1253,6 +1413,7 @@ export function WorkspaceWorkbenchView() {
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[2px] p-4"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="create-pr-modal-title"
           onClick={(e) => {
             if (e.target === e.currentTarget) setPrModalOpen(false);
           }}
@@ -1264,12 +1425,13 @@ export function WorkspaceWorkbenchView() {
             <div className="px-5 py-3.5 border-b border-outline-variant flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <GitPullRequest size={16} className="text-primary" />
-                <h2 className="text-[14px] font-semibold text-on-surface">
+                <h2 id="create-pr-modal-title" className="text-[14px] font-semibold text-on-surface">
                   Create GitHub Pull Request
                 </h2>
               </div>
               <button
                 type="button"
+                aria-label="Tutup modal Pull Request"
                 onClick={() => setPrModalOpen(false)}
                 className="p-1 text-on-surface-variant hover:text-on-surface cursor-pointer"
               >
@@ -1283,7 +1445,7 @@ export function WorkspaceWorkbenchView() {
                 <code className="font-mono text-on-surface">
                   {githubContext.fullName} ({githubContext.branch})
                 </code>{" "}
-                — {modifiedPaths.length} file diubah.
+                &mdash; {modifiedPaths.length} file diubah.
               </div>
 
               <div className="flex flex-col gap-1">
@@ -1318,7 +1480,7 @@ export function WorkspaceWorkbenchView() {
                 </div>
                 {modifiedPaths.map((p) => (
                   <div key={p} className="font-mono text-[11px] text-on-surface">
-                    • {p}
+                    &bull; {p}
                   </div>
                 ))}
               </div>
@@ -1328,14 +1490,18 @@ export function WorkspaceWorkbenchView() {
                   <span className="font-semibold">
                     PR #{prResult.number} berhasil dibuat!
                   </span>
-                  <a
-                    href={prResult.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="underline font-mono text-[11px] break-all"
-                  >
-                    {prResult.url}
-                  </a>
+                  {isSafeHttpsUrl(prResult.url) ? (
+                    <a
+                      href={prResult.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline font-mono text-[11px] break-all"
+                    >
+                      {prResult.url}
+                    </a>
+                  ) : (
+                    <span className="font-mono text-[11px] break-all">{prResult.url}</span>
+                  )}
                 </div>
               )}
             </div>

@@ -20,7 +20,11 @@ const SHA256_REGEX = /^[a-f0-9]{64}$/i;
 function isSafeHttpUrl(val: string): boolean {
   try {
     const parsed = new URL(val);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      !parsed.username &&
+      !parsed.password
+    );
   } catch {
     return false;
   }
@@ -41,11 +45,11 @@ const CategorySchema = z.enum([
 ]);
 
 const FindingSchema = z.object({
-  id: z.string().min(1).max(300),
+  id: z.string().min(1).max(500),
   ruleId: z.string().min(1).max(120),
   category: CategorySchema,
   severity: SeveritySchema,
-  title: z.string().min(1).max(300),
+  title: z.string().min(1).max(400),
   description: z.string().min(1).max(4000),
   remediation: z.string().min(1).max(4000),
   cweId: z.string().max(64).optional(),
@@ -69,7 +73,7 @@ const FindingSchema = z.object({
       "lineEnd must be greater than or equal to lineStart."
     )
     .optional(),
-  evidence: z.string().max(1000).optional(),
+  evidence: z.string().max(2000).optional(),
   patchable: z.boolean().optional(),
 });
 
@@ -105,9 +109,9 @@ const ImportedReportSchema = z
   })
   .refine(
     (report) =>
-      report.baselineScore === undefined ||
       report.scoreDelta === undefined ||
-      report.scoreDelta === report.score - report.baselineScore,
+      (report.baselineScore !== undefined &&
+        report.scoreDelta === report.score - report.baselineScore),
     "scoreDelta is inconsistent with score minus baselineScore."
   );
 
@@ -429,6 +433,7 @@ export function ReportVisualizerView() {
     }
   };
 
+  const safeSummary = report?.summary ?? { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   const safeFindings = Array.isArray(report?.findings) ? report.findings : [];
   const safeDisclaimers = Array.isArray(report?.disclaimers) ? report.disclaimers : [];
 
@@ -678,13 +683,13 @@ export function ReportVisualizerView() {
               <span className="font-mono text-[12px] text-on-surface-variant tabular-nums">
                 {report.baselineSummary
                   ? "Baseline \u2192 Post-Patch"
-                  : `${safeFindings.length} total findings${report.summary.info > 0 ? ` (${report.summary.info} info)` : ""}`}
+                  : `${safeFindings.length} total findings${safeSummary.info > 0 ? ` (${safeSummary.info} info)` : ""}`}
               </span>
             </div>
 
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               {severityRows.map((row) => {
-                const afterVal = report.summary[row.key];
+                const afterVal = safeSummary[row.key];
                 const beforeVal = report.baselineSummary?.[row.key];
                 const isReducedToZero =
                   beforeVal !== undefined && beforeVal > 0 && afterVal === 0;

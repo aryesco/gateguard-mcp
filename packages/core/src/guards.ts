@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
+const MAX_SYMLINK_HOPS = 16;
+
 export function maskSecret(rawValue: string): string {
   const trimmed = rawValue.trim();
   if (trimmed.length <= 12) {
@@ -23,7 +25,11 @@ function isPathInside(rootDir: string, targetPath: string): boolean {
   return true;
 }
 
-function resolveRealOrDeepest(targetPath: string): string | null {
+function resolveRealOrDeepest(targetPath: string, depth = 0): string | null {
+  if (depth > MAX_SYMLINK_HOPS) {
+    return null;
+  }
+
   const suffix: string[] = [];
   let current = targetPath;
 
@@ -37,7 +43,7 @@ function resolveRealOrDeepest(targetPath: string): string | null {
         throw err;
       }
 
-      // Tangkap dangling symlink (target symlink belum ada, tetapi link mengarah keluar workspace)
+      // Tangkap dangling symlink & telusuri rantai symlink hingga batas hop aman
       try {
         const stat = fs.lstatSync(current);
         if (stat.isSymbolicLink()) {
@@ -49,7 +55,9 @@ function resolveRealOrDeepest(targetPath: string): string | null {
             // Gunakan linkBase leksikal jika parent belum ada
           }
           const resolvedLink = path.resolve(linkBase, linkTarget);
-          return suffix.length > 0 ? path.join(resolvedLink, ...suffix.reverse()) : resolvedLink;
+          const nextPath =
+            suffix.length > 0 ? path.join(resolvedLink, ...suffix.reverse()) : resolvedLink;
+          return resolveRealOrDeepest(nextPath, depth + 1);
         }
       } catch {
         // Path memang belum ada di disk
@@ -66,6 +74,15 @@ function resolveRealOrDeepest(targetPath: string): string | null {
 }
 
 export function assertWithinWorkspace(projectRoot: string, targetPath: string): string {
+  if (
+    typeof projectRoot !== "string" ||
+    typeof targetPath !== "string" ||
+    projectRoot.includes("\0") ||
+    targetPath.includes("\0")
+  ) {
+    throw new Error("Akses ditolak: path mengandung karakter tidak valid.");
+  }
+
   const resolvedRoot = path.resolve(projectRoot);
   const resolvedTarget = path.resolve(resolvedRoot, targetPath);
 

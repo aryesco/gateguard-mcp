@@ -196,7 +196,9 @@ export function FileHashCheckerView() {
         }),
       });
 
-      const payload = (await response.json()) as FileHashCheckResponse & { error?: string };
+      const payload = (await response.json().catch(() => ({}))) as Partial<FileHashCheckResponse> & {
+        error?: string;
+      };
       if (reqId !== requestIdRef.current) return;
 
       if (!response.ok) {
@@ -204,7 +206,12 @@ export function FileHashCheckerView() {
         return;
       }
 
-      setResult(payload);
+      if (typeof payload.sha256 !== "string" || !Array.isArray(payload.sourcesChecked)) {
+        setErrorMsg("Received an unexpected response format from /api/check-hash.");
+        return;
+      }
+
+      setResult(payload as FileHashCheckResponse);
       setIsSample(false);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -504,7 +511,7 @@ export function FileHashCheckerView() {
       </section>
 
       {/* 3. Populated Hash & Threat Results Card */}
-      <section aria-labelledby="hash-results-heading">
+      <section aria-labelledby="hash-results-heading" className="flex flex-col gap-6">
         <article className="bg-surface-container border border-outline-variant rounded-[10px] p-5 md:p-6 shadow-sm dark:shadow-none flex flex-col gap-6">
           {/* Results Header + Checksum Status Badge */}
           <header className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-outline-variant">

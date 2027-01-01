@@ -32,6 +32,7 @@ export const DEFAULT_IGNORED_DIRS: ReadonlySet<string> = new Set([
   "dist",
   "build",
   ".next",
+  ".nuxt",
   "coverage",
   ".gateguard-backups",
   "target",
@@ -49,7 +50,7 @@ export function utf8ByteLength(text: string): number {
 }
 
 export function normalizeWorkspacePath(rawPath: string): string {
-  if (typeof rawPath !== "string" || rawPath.includes("\0")) {
+  if (typeof rawPath !== "string" || /[\x00-\x1f\x7f]/.test(rawPath)) {
     throw new Error("Akses ditolak: path file tidak valid.");
   }
 
@@ -95,13 +96,20 @@ export function toIgnoredDirSet(
   return ignoreDirs instanceof Set ? ignoreDirs : new Set(ignoreDirs);
 }
 
+export function isIgnoredDirName(
+  dirName: string,
+  ignoredDirs: ReadonlySet<string>
+): boolean {
+  return ignoredDirs.has(dirName) || ignoredDirs.has(dirName.toLowerCase());
+}
+
 export function hasIgnoredDirectory(
   normalizedPath: string,
   ignoredDirs: ReadonlySet<string>
 ): boolean {
   const parts = normalizedPath.split("/");
   for (let i = 0; i < parts.length - 1; i++) {
-    if (ignoredDirs.has(parts[i])) {
+    if (isIgnoredDirName(parts[i], ignoredDirs)) {
       return true;
     }
   }
@@ -128,7 +136,9 @@ export class MemoryWorkspace implements WorkspaceProvider {
     this.maxFileSizeBytes = options.maxFileSizeBytes;
 
     const entries =
-      Symbol.iterator in Object(initialFiles)
+      typeof initialFiles === "object" &&
+      initialFiles !== null &&
+      Symbol.iterator in initialFiles
         ? (initialFiles as Iterable<[string, string]>)
         : Object.entries(initialFiles as Record<string, string>);
 
@@ -209,11 +219,7 @@ export class MemoryWorkspace implements WorkspaceProvider {
   }
 
   toRecord(): Record<string, string> {
-    const out: Record<string, string> = {};
-    for (const [k, v] of this.files.entries()) {
-      out[k] = v;
-    }
-    return out;
+    return Object.fromEntries(this.files.entries());
   }
 
   getChangedFiles(): WorkspaceFileChange[] {

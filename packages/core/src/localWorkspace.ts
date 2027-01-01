@@ -2,12 +2,47 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { assertWithinWorkspace } from "./guards.js";
 import {
+  isIgnoredDirName,
   normalizeWorkspacePath,
   toIgnoredDirSet,
   type WorkspaceFileEntry,
   type WorkspaceListOptions,
   type WorkspaceProvider,
 } from "./workspace.js";
+
+const PROTECTED_WRITE_SEGMENTS = new Set([".git", ".gateguard-backups"]);
+
+function assertNotProtectedWritePath(normalizedPath: string): void {
+  const parts = normalizedPath.split("/");
+  if (parts.some((segment) => PROTECTED_WRITE_SEGMENTS.has(segment.toLowerCase()))) {
+    throw new Error(
+      `Akses ditolak: penulisan ke direktori internal "${normalizedPath}" tidak diizinkan.`
+    );
+  }
+}
+
+async function assertNoSymlinkSegments(rootPath: string, normalizedRelPath: string): Promise<void> {
+  const segments = normalizedRelPath.split("/");
+  let current = rootPath;
+  for (const seg of segments) {
+    current = path.join(current, seg);
+    try {
+      const lst = await fs.lstat(current);
+      if (lst.isSymbolicLink()) {
+        throw new Error(
+          `Akses ditolak: symbolic link terdeteksi pada "${normalizedRelPath}".`
+        );
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") {
+        // Sisa segmen belum ada di disk; aman untuk berhenti memeriksa
+        break;
+      }
+      throw err;
+    }
+  }
+}
 
 export class LocalFsWorkspace implements WorkspaceProvider {
   readonly kind = "local" as const;
@@ -55,7 +90,7 @@ export class LocalFsWorkspace implements WorkspaceProvider {
         const fullPath = path.join(currentDir, entry.name);
 
         if (entry.isDirectory()) {
-          if (ignoredDirs.has(entry.name)) {
+          if (isIgnoredDirName(entry.name, ignoredDirs)) {
             continue;
           }
           try {
@@ -73,8 +108,8 @@ export class LocalFsWorkspace implements WorkspaceProvider {
 
         try {
           const safePath = assertWithinWorkspace(this.rootPath, fullPath);
-          const stat = await fs.stat(safePath);
-          if (stat.size > maxFileSizeBytes) {
+          const stat = await fs.lstat(safePath);
+          if (stat.isSymbolicLink() || !stat.isFile() || stat.size > maxFileSizeBytes) {
             continue;
           }
           const relPosix = path
@@ -93,21 +128,33 @@ export class LocalFsWorkspace implements WorkspaceProvider {
   }
 
   async readFile(relativePath: string): Promise<string> {
-    const absPath = this.resolveAbsolutePath(relativePath);
+    const normalized = normalizeWorkspacePath(relativePath);
+    const absPath = assertWithinWorkspace(this.rootPath, normalized);
+    await assertNoSymlinkSegments(this.rootPath, normalized);
+    const stat = await fs.lstat(absPath);
+    if (!stat.isFile()) {
+      throw new Error(`Akses ditolak: "${normalized}" bukan file reguler.`);
+    }
     return fs.readFile(absPath, "utf8");
   }
 
   async writeFile(relativePath: string, content: string): Promise<void> {
-    const absPath = this.resolveAbsolutePath(relativePath);
+    const normalized = normalizeWorkspacePath(relativePath);
+    assertNotProtectedWritePath(normalized);
+    const absPath = assertWithinWorkspace(this.rootPath, normalized);
+    await assertNoSymlinkSegments(this.rootPath, normalized);
     await fs.mkdir(path.dirname(absPath), { recursive: true });
+    await assertNoSymlinkSegments(this.rootPath, normalized);
     await fs.writeFile(absPath, content, "utf8");
   }
 
   async exists(relativePath: string): Promise<boolean> {
     try {
-      const absPath = this.resolveAbsolutePath(relativePath);
-      await fs.access(absPath);
-      return true;
+      const normalized = normalizeWorkspacePath(relativePath);
+      const absPath = assertWithinWorkspace(this.rootPath, normalized);
+      await assertNoSymlinkSegments(this.rootPath, normalized);
+      const stat = await fs.lstat(absPath);
+      return stat.isFile() || stat.isDirectory();
     } catch {
       return false;
     }

@@ -5,7 +5,11 @@ const SHA256_REGEX = /^[a-f0-9]{64}$/i;
 function isSafeHttpUrl(val: string): boolean {
   try {
     const parsed = new URL(val);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      !parsed.username &&
+      !parsed.password
+    );
   } catch {
     return false;
   }
@@ -31,11 +35,11 @@ export const FindingCategorySchema = z.enum([
 export type FindingCategory = z.infer<typeof FindingCategorySchema>;
 
 export const FindingSchema = z.object({
-  id: z.string().min(1).max(300),
+  id: z.string().min(1).max(500),
   ruleId: z.string().min(1).max(120),
   category: FindingCategorySchema,
   severity: SeveritySchema,
-  title: z.string().min(1).max(300),
+  title: z.string().min(1).max(400),
   description: z.string().min(1).max(4000),
   remediation: z.string().min(1).max(4000),
   cweId: z.string().max(64).optional(),
@@ -48,7 +52,7 @@ export const FindingSchema = z.object({
       url: z
         .string()
         .max(2048)
-        .refine(isSafeHttpUrl, "URL lokasi harus menggunakan skema http atau https.")
+        .refine(isSafeHttpUrl, "URL lokasi harus menggunakan skema http/https tanpa kredensial.")
         .optional(),
     })
     .refine(
@@ -59,7 +63,7 @@ export const FindingSchema = z.object({
       "lineEnd harus lebih besar atau sama dengan lineStart."
     )
     .optional(),
-  evidence: z.string().max(1000).optional(),
+  evidence: z.string().max(2000).optional(),
   patchable: z.boolean().default(false),
 });
 export type Finding = z.infer<typeof FindingSchema>;
@@ -81,7 +85,7 @@ export const SecurityReportSchema = z
       url: z
         .string()
         .max(2048)
-        .refine(isSafeHttpUrl, "URL target harus menggunakan skema http atau https.")
+        .refine(isSafeHttpUrl, "URL target harus menggunakan skema http/https tanpa kredensial.")
         .optional(),
       projectName: z.string().max(200).optional(),
       fileHashSha256: z
@@ -99,9 +103,9 @@ export const SecurityReportSchema = z
   })
   .refine(
     (report) =>
-      report.baselineScore === undefined ||
       report.scoreDelta === undefined ||
-      report.scoreDelta === report.score - report.baselineScore,
+      (report.baselineScore !== undefined &&
+        report.scoreDelta === report.score - report.baselineScore),
     "scoreDelta tidak konsisten dengan selisih score dan baselineScore."
   );
 export type SecurityReport = z.infer<typeof SecurityReportSchema>;

@@ -359,7 +359,9 @@ export function UrlAuditorView() {
         }),
       });
 
-      const payload = (await response.json()) as UrlAuditResponse & { error?: string };
+      const payload = (await response.json().catch(() => ({}))) as Partial<UrlAuditResponse> & {
+        error?: string;
+      };
       if (reqId !== requestIdRef.current) return;
 
       if (!response.ok) {
@@ -367,7 +369,12 @@ export function UrlAuditorView() {
         return;
       }
 
-      setResult(payload);
+      if (typeof payload.score !== "number" || !Array.isArray(payload.headersAudit)) {
+        setErrorMsg("Received an unexpected response format from /api/audit-url.");
+        return;
+      }
+
+      setResult(payload as UrlAuditResponse);
       setIsSample(false);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -403,6 +410,7 @@ export function UrlAuditorView() {
     }
   };
 
+  const safeSummary = result?.summary ?? { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   const safeHeadersAudit = Array.isArray(result?.headersAudit) ? result.headersAudit : [];
   const safeFindings = Array.isArray(result?.findings) ? result.findings : [];
   const safeDisclaimers = Array.isArray(result?.disclaimers) ? result.disclaimers : [];
@@ -590,38 +598,38 @@ export function UrlAuditorView() {
           <div className="grid grid-cols-4 gap-2 pt-3 border-t border-outline-variant">
             <div
               className={`flex flex-col gap-0.5 p-2 rounded-[6px] text-center md:text-left ${
-                result.summary.critical > 0
+                safeSummary.critical > 0
                   ? "bg-error-container dark:bg-surface-container-high"
                   : "bg-surface-container-high"
               }`}
             >
               <span
                 className={`font-mono text-[15px] font-semibold tabular-nums ${
-                  result.summary.critical > 0 ? "text-on-error-container" : "text-on-surface"
+                  safeSummary.critical > 0 ? "text-on-error-container" : "text-on-surface"
                 }`}
               >
-                {result.summary.critical}
+                {safeSummary.critical}
               </span>
               <span className="text-[11px] font-medium text-on-surface-variant">Critical</span>
             </div>
 
             <div
               className={`flex flex-col gap-0.5 p-2 rounded-[6px] text-center md:text-left ${
-                result.summary.high > 0
+                safeSummary.high > 0
                   ? "bg-error-container dark:bg-surface-container-high"
                   : "bg-surface-container-high"
               }`}
             >
               <span
                 className={`font-mono text-[15px] font-semibold tabular-nums ${
-                  result.summary.high > 0 ? "text-on-error-container" : "text-on-surface"
+                  safeSummary.high > 0 ? "text-on-error-container" : "text-on-surface"
                 }`}
               >
-                {result.summary.high}
+                {safeSummary.high}
               </span>
               <span
                 className={`text-[11px] font-medium ${
-                  result.summary.high > 0
+                  safeSummary.high > 0
                     ? "text-on-error-container dark:text-on-surface-variant"
                     : "text-on-surface-variant"
                 }`}
@@ -632,21 +640,21 @@ export function UrlAuditorView() {
 
             <div
               className={`flex flex-col gap-0.5 p-2 rounded-[6px] text-center md:text-left ${
-                result.summary.medium > 0
+                safeSummary.medium > 0
                   ? "bg-warning-container dark:bg-surface-container-high"
                   : "bg-surface-container-high"
               }`}
             >
               <span
                 className={`font-mono text-[15px] font-semibold tabular-nums ${
-                  result.summary.medium > 0 ? "text-on-warning-container" : "text-on-surface"
+                  safeSummary.medium > 0 ? "text-on-warning-container" : "text-on-surface"
                 }`}
               >
-                {result.summary.medium}
+                {safeSummary.medium}
               </span>
               <span
                 className={`text-[11px] font-medium ${
-                  result.summary.medium > 0
+                  safeSummary.medium > 0
                     ? "text-on-warning-container dark:text-on-surface-variant"
                     : "text-on-surface-variant"
                 }`}
@@ -657,7 +665,7 @@ export function UrlAuditorView() {
 
             <div className="flex flex-col gap-0.5 p-2 rounded-[6px] bg-surface-container-high text-center md:text-left">
               <span className="font-mono text-[15px] font-semibold text-on-surface-variant tabular-nums">
-                {result.summary.low}
+                {safeSummary.low}
               </span>
               <span className="text-[11px] font-medium text-on-surface-variant">Low</span>
             </div>

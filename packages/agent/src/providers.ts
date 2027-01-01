@@ -110,15 +110,27 @@ export interface AiCompletionResult {
 }
 
 const DEFAULT_TIMEOUT_MS = 45_000;
+const MIN_TIMEOUT_MS = 1_000;
+const MAX_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_TOKENS = 2_048;
+const MAX_RESPONSE_JSON_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_ERROR_BODY_BYTES = 16 * 1024; // 16 KB
 
 export function sanitizeProviderError(raw: string, apiKey?: string): string {
   let clean = raw.replace(/\s+/g, " ").trim();
   const trimmedKey = apiKey?.trim();
   if (trimmedKey && trimmedKey.length >= 6) {
     clean = clean.split(trimmedKey).join("[REDACTED_API_KEY]");
+    const encodedKey = encodeURIComponent(trimmedKey);
+    if (encodedKey !== trimmedKey) {
+      clean = clean.split(encodedKey).join("[REDACTED_API_KEY]");
+    }
   }
-  clean = clean.replace(/(?:Bearer|x-goog-api-key|x-api-key)\s+[A-Za-z0-9._\-+/=]+/gi, "[REDACTED_AUTH]");
+  clean = clean.replace(
+    /(?:Bearer|x-goog-api-key|x-api-key|authorization)[\s:=]+[A-Za-z0-9._\-+/=]+/gi,
+    "[REDACTED_AUTH]"
+  );
+  clean = clean.replace(/([?&](?:api_?key|key)=)[^&\s]+/gi, "$1[REDACTED_API_KEY]");
   return clean.length > 350 ? `${clean.slice(0, 347)}...` : clean;
 }
 
@@ -136,6 +148,10 @@ export function normalizeProviderBaseUrl(rawUrl: string): string {
 
   if (parsed.username || parsed.password) {
     throw new Error("Base URL penyedia AI tidak boleh menyertakan kredensial di dalam URL.");
+  }
+
+  if (parsed.search || parsed.hash) {
+    throw new Error("Base URL penyedia AI tidak boleh menyertakan query string atau fragment.");
   }
 
   return parsed.toString().replace(/\/+$/, "");
@@ -168,20 +184,101 @@ function resolveRuntimeConfig(config: AiProviderConfig): {
 
   const baseUrl = normalizeProviderBaseUrl(rawBaseUrl);
   const model = (config.model ?? descriptor.defaultModel).trim();
-  if (!model) {
-    throw new Error(`Nama model AI tidak boleh kosong untuk penyedia "${descriptor.label}".`);
+  if (!model || model.length > 160 || /[\r\n]/.test(model)) {
+    throw new Error(`Nama model AI tidak valid untuk penyedia "${descriptor.label}".`);
   }
+
+  const rawTimeout = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = Number.isFinite(rawTimeout)
+    ? Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.floor(rawTimeout)))
+    : DEFAULT_TIMEOUT_MS;
+
+  const rawTemp = config.temperature ?? 0.1;
+  const temperature = Number.isFinite(rawTemp)
+    ? Math.min(2, Math.max(0, rawTemp))
+    : 0.1;
+
+  const rawMaxTokens = config.maxTokens ?? DEFAULT_MAX_TOKENS;
+  const maxTokens = Number.isFinite(rawMaxTokens)
+    ? Math.min(16_384, Math.max(16, Math.floor(rawMaxTokens)))
+    : DEFAULT_MAX_TOKENS;
 
   return {
     provider: config.provider,
     apiKey,
     model,
     baseUrl,
-    timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-    temperature: config.temperature ?? 0.1,
-    maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
+    timeoutMs,
+    temperature,
+    maxTokens,
     fetchFn: config.fetchFn ?? fetch,
   };
+}
+
+async function readResponseTextBounded(res: Response, maxBytes: number): Promise<string> {
+  const contentLength = res.headers?.get?.("content-length");
+  if (contentLength) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(`Ukuran respons API AI melebihi batas maksimal (${maxBytes} byte).`);
+    }
+  }
+
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Ukuran respons API AI melebihi batas maksimal (${maxBytes} byte).`);
+      }
+      chunks.push(value);
+    }
+
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+
+    return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+  }
+
+  const text = typeof res.text === "function" ? await res.text() : "";
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    return text.slice(0, maxBytes);
+  }
+  return text;
+}
+
+async function readResponseJsonBounded<T>(res: Response, maxBytes: number): Promise<T> {
+  if (res.body && typeof res.body.getReader === "function") {
+    const rawText = await readResponseTextBounded(res, maxBytes);
+    try {
+      return JSON.parse(rawText) as T;
+    } catch {
+      throw new Error("Respons API AI bukan JSON yang valid.");
+    }
+  }
+
+  const contentLength = res.headers?.get?.("content-length");
+  if (contentLength) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(`Ukuran respons API AI melebihi batas maksimal (${maxBytes} byte).`);
+    }
+  }
+
+  return (await res.json()) as T;
 }
 
 async function fetchWithTimeout(
@@ -193,7 +290,18 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetchFn(url, { ...init, signal: controller.signal });
+    const res = await fetchFn(url, {
+      ...init,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(
+        `Redirect HTTP (${res.status}) dari endpoint AI diblokir demi keamanan (SSRF guard).`
+      );
+    }
+    return res;
   } catch (err) {
     if (err instanceof Error && err.name === "AbortError") {
       throw new Error(`Permintaan ke API AI timeout setelah ${timeoutMs}ms.`);
@@ -275,20 +383,20 @@ async function callGemini(
   );
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
+    const errText = await readResponseTextBounded(res, MAX_ERROR_BODY_BYTES).catch(() => "");
     throw new Error(
       `Gemini API error (HTTP ${res.status}): ${sanitizeProviderError(errText, rt.apiKey)}`
     );
   }
 
-  const data = (await res.json()) as {
+  const data = await readResponseJsonBounded<{
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
     usageMetadata?: {
       promptTokenCount?: number;
       candidatesTokenCount?: number;
       totalTokenCount?: number;
     };
-  };
+  }>(res, MAX_RESPONSE_JSON_BYTES);
 
   const text = (data.candidates?.[0]?.content?.parts ?? [])
     .map((p) => p.text ?? "")
@@ -330,6 +438,10 @@ async function callAnthropic(
       content: m.content,
     }));
 
+  if (chatMessages.length === 0) {
+    chatMessages.push({ role: "user", content: "Lanjutkan analisis." });
+  }
+
   const url = `${rt.baseUrl}/messages`;
   const body: Record<string, unknown> = {
     model: rt.model,
@@ -358,16 +470,16 @@ async function callAnthropic(
   );
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
+    const errText = await readResponseTextBounded(res, MAX_ERROR_BODY_BYTES).catch(() => "");
     throw new Error(
       `Anthropic API error (HTTP ${res.status}): ${sanitizeProviderError(errText, rt.apiKey)}`
     );
   }
 
-  const data = (await res.json()) as {
+  const data = await readResponseJsonBounded<{
     content?: Array<{ type?: string; text?: string }>;
     usage?: { input_tokens?: number; output_tokens?: number };
-  };
+  }>(res, MAX_RESPONSE_JSON_BYTES);
 
   const text = (data.content ?? [])
     .filter((block) => block.type === "text" && typeof block.text === "string")
@@ -435,20 +547,20 @@ async function callOpenAiCompatible(
   );
 
   if (!res.ok) {
-    const errText = await res.text().catch(() => "");
+    const errText = await readResponseTextBounded(res, MAX_ERROR_BODY_BYTES).catch(() => "");
     throw new Error(
       `${rt.provider} API error (HTTP ${res.status}): ${sanitizeProviderError(errText, rt.apiKey)}`
     );
   }
 
-  const data = (await res.json()) as {
+  const data = await readResponseJsonBounded<{
     choices?: Array<{ message?: { content?: string | null } }>;
     usage?: {
       prompt_tokens?: number;
       completion_tokens?: number;
       total_tokens?: number;
     };
-  };
+  }>(res, MAX_RESPONSE_JSON_BYTES);
 
   const text = (data.choices?.[0]?.message?.content ?? "").trim();
   if (!text) {
@@ -469,26 +581,55 @@ async function callOpenAiCompatible(
   };
 }
 
+function isParsableJson(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function extractJsonFromText(rawText: string): string {
   const trimmed = rawText.trim();
+  if (isParsableJson(trimmed)) {
+    return trimmed;
+  }
+
+  const outerFence = trimmed.match(/^```(?:json)?\s*([\s\S]*)\s*```$/i);
+  if (outerFence?.[1]) {
+    const candidate = outerFence[1].trim();
+    if (isParsableJson(candidate)) {
+      return candidate;
+    }
+  }
+
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  const firstBracket = trimmed.indexOf("[");
+  const lastBracket = trimmed.lastIndexOf("]");
+
+  const candidates: Array<{ idx: number; slice: string }> = [];
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push({ idx: firstBrace, slice: trimmed.slice(firstBrace, lastBrace + 1) });
+  }
+  if (firstBracket !== -1 && lastBracket > firstBracket) {
+    candidates.push({ idx: firstBracket, slice: trimmed.slice(firstBracket, lastBracket + 1) });
+  }
+  candidates.sort((a, b) => a.idx - b.idx);
+
+  for (const c of candidates) {
+    if (isParsableJson(c.slice)) {
+      return c.slice;
+    }
+  }
+
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenced?.[1]) {
     return fenced[1].trim();
   }
 
-  const firstBrace = trimmed.indexOf("{");
-  const lastBrace = trimmed.lastIndexOf("}");
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    return trimmed.slice(firstBrace, lastBrace + 1);
-  }
-
-  const firstBracket = trimmed.indexOf("[");
-  const lastBracket = trimmed.lastIndexOf("]");
-  if (firstBracket !== -1 && lastBracket > firstBracket) {
-    return trimmed.slice(firstBracket, lastBracket + 1);
-  }
-
-  return trimmed;
+  return candidates[0]?.slice ?? trimmed;
 }
 
 export async function completeJson<TSchema extends z.ZodType>(
@@ -512,7 +653,7 @@ export async function completeJson<TSchema extends z.ZodType>(
   if (!validated.success) {
     const firstIssue = validated.error.issues[0];
     throw new Error(
-      `Struktur JSON dari AI tidak sesuai skema (${firstIssue?.path.join(".") || "root"}: ${firstIssue?.message ?? "invalid"}).`
+      `Struktur JSON dari AI tidak sesuai skema (${firstIssue?.path.join(".") || "root"}: ${firstIssue?.message ?? "invalid"}).`,
     );
   }
 

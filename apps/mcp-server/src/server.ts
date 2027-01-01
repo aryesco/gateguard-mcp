@@ -11,6 +11,7 @@ import {
   calculateSecurityScore,
   checkFileHash,
   checkUrlReputation,
+  deduplicateFindingsHighestSeverity,
   formatReportMarkdown,
   saveSecurityReport,
   scanCodeVulnerabilities,
@@ -29,6 +30,8 @@ export interface GateGuardServerDeps {
 }
 
 const MAX_ERROR_MESSAGE_LENGTH = 500;
+const MAX_REPORT_DISCLAIMERS = 50;
+const MAX_DISCLAIMER_LEN = 1000;
 
 function okResult(payload: unknown) {
   return {
@@ -43,13 +46,19 @@ function collectSensitiveTokens(deps: GateGuardServerDeps): string[] {
     process.env.VIRUSTOTAL_API_KEY,
     process.env.ABUSECH_AUTH_KEY,
   ];
-  return candidates.filter((v): v is string => typeof v === "string" && v.trim().length >= 8);
+  return candidates
+    .map((v) => (typeof v === "string" ? v.trim() : ""))
+    .filter((v) => v.length >= 8);
 }
 
 function sanitizeErrorMessage(err: unknown, sensitiveTokens: string[]): string {
   let message = err instanceof Error ? err.message : String(err);
   for (const token of sensitiveTokens) {
     message = message.split(token).join("[REDACTED]");
+    const encoded = encodeURIComponent(token);
+    if (encoded !== token) {
+      message = message.split(encoded).join("[REDACTED]");
+    }
   }
   message = message.replace(/\r?\n+/g, " ").trim();
   if (message.length > MAX_ERROR_MESSAGE_LENGTH) {
@@ -78,6 +87,10 @@ function makeErrorResult(sensitiveTokens: string[], err: unknown, hint?: string)
 }
 
 function assertWithinAllowedRoots(targetPath: string, allowedRoots?: string[]): string {
+  if (typeof targetPath !== "string" || targetPath.includes("\0")) {
+    throw new Error("Akses ditolak: path mengandung karakter tidak valid.");
+  }
+
   const resolved = path.resolve(targetPath);
   if (!allowedRoots || allowedRoots.length === 0) {
     return resolved;
@@ -164,36 +177,36 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
         const disclaimers = [...audit.disclaimers];
 
         if (check_reputation) {
-          reputation = await checkUrlReputation(audit.finalUrl, {
-            fetchFn: deps.fetchFn,
-            virusTotalApiKey: deps.virusTotalApiKey,
-            abuseChAuthKey: deps.abuseChAuthKey,
-          });
-          disclaimers.push(reputation.disclaimer);
-
-          if (reputation.reputation === "malicious") {
-            combinedFindings.push({
-              id: `REPUTATION_URL_MALICIOUS:${audit.finalUrl}`,
-              ruleId: "REPUTATION_URL_MALICIOUS",
-              category: "reputation",
-              severity: "critical",
-              title: "URL tercatat berbahaya di database ancaman publik",
-              description: `URL ${audit.finalUrl} terdeteksi berbahaya (${reputation.detectionsCount} deteksi) pada sumber threat intelligence.`,
-              remediation:
-                "Segera periksa apakah domain atau server disusupi, bersihkan file berbahaya, lalu ajukan peninjauan ulang ke penyedia threat intelligence.",
-              location: { url: audit.finalUrl },
-              patchable: false,
+          try {
+            reputation = await checkUrlReputation(audit.finalUrl, {
+              fetchFn: deps.fetchFn,
+              virusTotalApiKey: deps.virusTotalApiKey,
+              abuseChAuthKey: deps.abuseChAuthKey,
             });
+            disclaimers.push(reputation.disclaimer);
+
+            if (reputation.reputation === "malicious") {
+              combinedFindings.push({
+                id: `REPUTATION_URL_MALICIOUS:${audit.finalUrl}`.slice(0, 480),
+                ruleId: "REPUTATION_URL_MALICIOUS",
+                category: "reputation",
+                severity: "critical",
+                title: "URL tercatat berbahaya di database ancaman publik",
+                description: `URL ${audit.finalUrl} terdeteksi berbahaya (${reputation.detectionsCount} deteksi) pada sumber threat intelligence.`,
+                remediation:
+                  "Segera periksa apakah domain atau server disusupi, bersihkan file berbahaya, lalu ajukan peninjauan ulang ke penyedia threat intelligence.",
+                location: { url: audit.finalUrl },
+                patchable: false,
+              });
+            }
+          } catch {
+            disclaimers.push(
+              "Pemeriksaan reputasi URL eksternal sedang tidak tersedia; hasil audit header, SSL, dan CORS tetap ditampilkan."
+            );
           }
         }
 
-        const uniqueFindingsMap = new Map<string, Finding>();
-        for (const f of combinedFindings) {
-          if (!uniqueFindingsMap.has(f.id)) {
-            uniqueFindingsMap.set(f.id, f);
-          }
-        }
-        const uniqueFindings = Array.from(uniqueFindingsMap.values());
+        const uniqueFindings = deduplicateFindingsHighestSeverity(combinedFindings);
         const scored = calculateSecurityScore(uniqueFindings);
 
         return okResult({
@@ -568,10 +581,22 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
         const warnings: string[] = [];
         const target: { url?: string; projectName?: string } = {};
 
+        const addDisclaimer = (text: string) => {
+          if (disclaimers.size >= MAX_REPORT_DISCLAIMERS) return;
+          const clean = text.replace(/\r?\n+/g, " ").trim();
+          if (!clean) return;
+          disclaimers.add(
+            clean.length > MAX_DISCLAIMER_LEN
+              ? `${clean.slice(0, MAX_DISCLAIMER_LEN - 3)}...`
+              : clean
+          );
+        };
+
         let safeProjectPath: string | undefined;
         if (project_path) {
           safeProjectPath = await assertExistingProjectDirectory(project_path, deps.allowedRoots);
-          target.projectName = path.basename(safeProjectPath);
+          const rawName = path.basename(safeProjectPath) || safeProjectPath;
+          target.projectName = rawName.slice(0, 200);
           const [secrets, depsAudit, codeScan] = await Promise.all([
             scanRepoSecrets(safeProjectPath),
             auditDependencies(safeProjectPath, { fetchFn: deps.fetchFn }),
@@ -580,7 +605,7 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
           findings.push(...secrets.findings, ...depsAudit.findings, ...codeScan.findings);
           for (const warning of depsAudit.warnings) {
             warnings.push(warning);
-            disclaimers.add(`Peringatan audit dependensi: ${warning}`);
+            addDisclaimer(`Peringatan audit dependensi: ${warning}`);
           }
         }
 
@@ -589,28 +614,34 @@ export function createGateGuardServer(deps: GateGuardServerDeps = {}): McpServer
             fetchFn: deps.fetchFn,
             lookupFn: deps.lookupFn,
           });
-          target.url = urlAudit.finalUrl;
+          target.url = urlAudit.finalUrl.slice(0, 2048);
           findings.push(...urlAudit.findings);
-          for (const d of urlAudit.disclaimers) disclaimers.add(d);
+          for (const d of urlAudit.disclaimers) addDisclaimer(d);
 
-          const rep = await checkUrlReputation(urlAudit.finalUrl, {
-            fetchFn: deps.fetchFn,
-            virusTotalApiKey: deps.virusTotalApiKey,
-            abuseChAuthKey: deps.abuseChAuthKey,
-          });
-          disclaimers.add(rep.disclaimer);
-          if (rep.reputation === "malicious") {
-            findings.push({
-              id: `REPUTATION_URL_MALICIOUS:${urlAudit.finalUrl}`,
-              ruleId: "REPUTATION_URL_MALICIOUS",
-              category: "reputation",
-              severity: "critical",
-              title: "URL tercatat berbahaya di database ancaman publik",
-              description: `URL ${urlAudit.finalUrl} terdeteksi berbahaya (${rep.detectionsCount} deteksi).`,
-              remediation: "Segera lakukan investigasi dan pembersihan domain/server.",
-              location: { url: urlAudit.finalUrl },
-              patchable: false,
+          try {
+            const rep = await checkUrlReputation(urlAudit.finalUrl, {
+              fetchFn: deps.fetchFn,
+              virusTotalApiKey: deps.virusTotalApiKey,
+              abuseChAuthKey: deps.abuseChAuthKey,
             });
+            addDisclaimer(rep.disclaimer);
+            if (rep.reputation === "malicious") {
+              findings.push({
+                id: `REPUTATION_URL_MALICIOUS:${urlAudit.finalUrl}`.slice(0, 480),
+                ruleId: "REPUTATION_URL_MALICIOUS",
+                category: "reputation",
+                severity: "critical",
+                title: "URL tercatat berbahaya di database ancaman publik",
+                description: `URL ${urlAudit.finalUrl} terdeteksi berbahaya (${rep.detectionsCount} deteksi).`,
+                remediation: "Segera lakukan investigasi dan pembersihan domain/server.",
+                location: { url: urlAudit.finalUrl },
+                patchable: false,
+              });
+            }
+          } catch {
+            addDisclaimer(
+              "Pemeriksaan reputasi URL eksternal sedang tidak tersedia; hasil audit lainnya tetap disertakan."
+            );
           }
         }
 

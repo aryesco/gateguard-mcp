@@ -42,7 +42,7 @@ export interface WorkspaceScanResponse {
     medium: number;
     low: number;
     info: number;
-    total: number;
+    total?: number;
   };
   findings: WorkspaceFinding[];
   rawFindingsCount: number;
@@ -112,6 +112,8 @@ const IGNORED_DIRS = new Set([
   "__macosx",
 ]);
 
+const FORBIDDEN_PATH_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
+
 const TEXT_EXTENSIONS = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
   ".json", ".yml", ".yaml", ".toml", ".env",
@@ -124,9 +126,11 @@ const TEXT_BASENAMES = new Set([
   "package-lock.json", "cargo.toml", "cargo.lock", ".gitignore",
 ]);
 
+const MAX_ZIP_ARCHIVE_BYTES = 25 * 1024 * 1024; // 25 MB
 const MAX_ZIP_FILES = 200;
 const MAX_ZIP_SINGLE_BYTES = 200 * 1024;
 const MAX_ZIP_TOTAL_BYTES = 2 * 1024 * 1024;
+const MAX_ZIP_FILTER_INFLATED_BUDGET = 4 * 1024 * 1024; // Guard anti ZIP bomb saat pre-filter
 
 export const DEMO_WORKSPACE_FILES: Record<string, string> = {
   "package.json": JSON.stringify(
@@ -188,10 +192,16 @@ export const DEMO_WORKSPACE_FILES: Record<string, string> = {
 };
 
 function sanitizeRelativePath(raw: string): string | null {
-  const cleaned = raw.replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!cleaned || cleaned.endsWith("/")) return null;
+  if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return null;
+  const cleaned = raw.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!cleaned || cleaned.endsWith("/") || /^[a-zA-Z]:/.test(cleaned)) return null;
   const parts = cleaned.split("/").filter((seg) => seg && seg !== ".");
-  if (parts.length === 0 || parts.some((seg) => seg === "..")) return null;
+  if (
+    parts.length === 0 ||
+    parts.some((seg) => seg === ".." || FORBIDDEN_PATH_SEGMENTS.has(seg.toLowerCase()))
+  ) {
+    return null;
+  }
   if (parts.slice(0, -1).some((dir) => IGNORED_DIRS.has(dir.toLowerCase()))) {
     return null;
   }
@@ -200,8 +210,9 @@ function sanitizeRelativePath(raw: string): string | null {
 
 function isEligibleTextFile(relPath: string): boolean {
   const base = relPath.split("/").pop()?.toLowerCase() ?? "";
+  if (base.startsWith("._")) return false;
   if (TEXT_BASENAMES.has(base)) return true;
-  if (base === ".env" || (base.startsWith(".env.") && !base.endsWith(".example"))) {
+  if (base === ".env" || (base.startsWith(".env.") && !base.endsWith(".example") && !base.endsWith(".sample"))) {
     return true;
   }
   const dot = base.lastIndexOf(".");
@@ -212,30 +223,64 @@ function isEligibleTextFile(relPath: string): boolean {
 export async function extractZipToFiles(
   file: File
 ): Promise<{ files: Record<string, string>; skippedCount: number }> {
-  if (file.size > 25 * 1024 * 1024) {
+  if (file.size > MAX_ZIP_ARCHIVE_BYTES) {
     throw new Error("Ukuran file ZIP maksimal 25 MB.");
   }
 
   const buffer = new Uint8Array(await file.arrayBuffer());
-  const unzipped = unzipSync(buffer);
+  let preSkippedCount = 0;
+  let plannedFiles = 0;
+  let plannedBytes = 0;
+
+  const unzipped = unzipSync(buffer, {
+    filter: (entry) => {
+      if (entry.name.endsWith("/")) return false;
+
+      const candidate = sanitizeRelativePath(entry.name);
+      if (!candidate || !isEligibleTextFile(candidate)) {
+        preSkippedCount += 1;
+        return false;
+      }
+
+      if (
+        plannedFiles >= MAX_ZIP_FILES ||
+        entry.originalSize > MAX_ZIP_SINGLE_BYTES ||
+        plannedBytes + entry.originalSize > MAX_ZIP_FILTER_INFLATED_BUDGET
+      ) {
+        preSkippedCount += 1;
+        return false;
+      }
+
+      plannedFiles += 1;
+      plannedBytes += Math.max(0, entry.originalSize);
+      return true;
+    },
+  });
+
   const rawEntries = Object.entries(unzipped).filter(([name]) => !name.endsWith("/"));
 
   // Hapus folder root tunggal bawaan GitHub/ZIP (mis. "my-repo-main/src/index.ts")
+  // __MACOSX sudah tersaring oleh filter di atas sehingga tidak mengganggu deteksi root prefix
+  const normalizedEntries = rawEntries.flatMap(([name, bytes]) => {
+    const normalizedRaw = sanitizeRelativePath(name);
+    return normalizedRaw !== null ? [{ normalizedRaw, bytes }] : [];
+  });
+
   const firstSegments = new Set(
-    rawEntries
-      .map(([name]) => name.replace(/\\/g, "/").replace(/^\/+/, "").split("/")[0])
+    normalizedEntries
+      .map((item) => item.normalizedRaw.split("/")[0])
       .filter(Boolean)
   );
   const stripRootPrefix =
     firstSegments.size === 1 &&
-    rawEntries.every(([name]) => name.replace(/\\/g, "/").replace(/^\/+/, "").includes("/"));
+    normalizedEntries.length > 0 &&
+    normalizedEntries.every((item) => item.normalizedRaw.includes("/"));
 
-  const files: Record<string, string> = {};
+  const filesMap = new Map<string, string>();
   let totalBytes = 0;
-  let skippedCount = 0;
+  let skippedCount = preSkippedCount + (rawEntries.length - normalizedEntries.length);
 
-  for (const [rawName, bytes] of rawEntries) {
-    const normalizedRaw = rawName.replace(/\\/g, "/").replace(/^\/+/, "");
+  for (const { normalizedRaw, bytes } of normalizedEntries) {
     const stripped = stripRootPrefix
       ? normalizedRaw.slice(normalizedRaw.indexOf("/") + 1)
       : normalizedRaw;
@@ -247,7 +292,7 @@ export async function extractZipToFiles(
     }
 
     if (
-      Object.keys(files).length >= MAX_ZIP_FILES ||
+      filesMap.size >= MAX_ZIP_FILES ||
       bytes.byteLength > MAX_ZIP_SINGLE_BYTES ||
       totalBytes + bytes.byteLength > MAX_ZIP_TOTAL_BYTES
     ) {
@@ -255,35 +300,29 @@ export async function extractZipToFiles(
       continue;
     }
 
-    // Lewati file biner yang mengandung null byte
-    let hasNullByte = false;
-    const sampleLen = Math.min(bytes.byteLength, 2048);
-    for (let i = 0; i < sampleLen; i += 1) {
-      if (bytes[i] === 0) {
-        hasNullByte = true;
-        break;
-      }
-    }
-    if (hasNullByte) {
+    // Lewati file biner yang mengandung null byte pada seluruh isi file (maks 200 KB)
+    if (bytes.includes(0)) {
       skippedCount += 1;
       continue;
     }
 
-    files[relPath] = strFromU8(bytes);
+    filesMap.set(relPath, strFromU8(bytes));
     totalBytes += bytes.byteLength;
   }
 
-  if (Object.keys(files).length === 0) {
+  if (filesMap.size === 0) {
     throw new Error("Tidak ada file kode sumber teks yang didukung di dalam arsip ZIP ini.");
   }
 
-  return { files, skippedCount };
+  return { files: Object.fromEntries(filesMap.entries()), skippedCount };
 }
 
 export function createPatchedZipBlob(files: Record<string, string>): Blob {
   const payload: Record<string, Uint8Array> = {};
   for (const [filePath, content] of Object.entries(files)) {
-    payload[filePath] = strToU8(content);
+    const safePath = sanitizeRelativePath(filePath);
+    if (!safePath) continue;
+    payload[safePath] = strToU8(content);
   }
   const zipped = zipSync(payload, { level: 6 });
   return new Blob([zipped.slice()], { type: "application/zip" });

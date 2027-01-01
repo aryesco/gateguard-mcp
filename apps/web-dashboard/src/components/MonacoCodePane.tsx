@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import Editor, { DiffEditor, loader, type Monaco } from "@monaco-editor/react";
 import type * as monacoEditor from "monaco-editor";
 import { detectMonacoLanguage, type WorkspaceFinding } from "@/lib/workspaceClient";
@@ -9,7 +9,7 @@ import { useTheme } from "./ThemeProvider";
 let monacoConfigured = false;
 function ensureLocalMonacoLoader() {
   if (!monacoConfigured && typeof window !== "undefined") {
-    // Self-hosted Monaco dari /public/vs — bebas CDN & patuh CSP 'self'
+    // Self-hosted Monaco dari /public/vs ? bebas CDN & patuh CSP 'self'
     loader.config({ paths: { vs: `${window.location.origin}/vs` } });
     monacoConfigured = true;
   }
@@ -23,6 +23,7 @@ export interface MonacoCodePaneProps {
   diffModified?: string;
   findings: WorkspaceFinding[];
   focusLine?: number | null;
+  focusNonce?: number;
   onChange: (nextValue: string) => void;
 }
 
@@ -34,6 +35,7 @@ export function MonacoCodePane({
   diffModified,
   findings,
   focusLine,
+  focusNonce,
   onChange,
 }: MonacoCodePaneProps) {
   ensureLocalMonacoLoader();
@@ -43,7 +45,40 @@ export function MonacoCodePane({
   const language = detectMonacoLanguage(filePath);
 
   const editorRef = useRef<monacoEditor.editor.IStandaloneCodeEditor | null>(null);
+  const diffEditorRef = useRef<monacoEditor.editor.IStandaloneDiffEditor | null>(null);
   const monacoRef = useRef<Monaco | null>(null);
+  const [editorMountTick, setEditorMountTick] = useState(0);
+
+  // Bersihkan referensi editor lama saat berpindah mode
+  useEffect(() => {
+    if (mode === "diff") {
+      editorRef.current = null;
+    }
+  }, [mode]);
+
+  // Dispose model DiffEditor dengan urutan aman agar bebas memory leak maupun crash dispose
+  useEffect(() => {
+    if (mode !== "diff") return;
+    return () => {
+      const diffEd = diffEditorRef.current;
+      diffEditorRef.current = null;
+      if (!diffEd) return;
+      try {
+        const models = diffEd.getModel();
+        diffEd.setModel(null);
+        queueMicrotask(() => {
+          if (models?.original && !models.original.isDisposed()) {
+            models.original.dispose();
+          }
+          if (models?.modified && !models.modified.isDisposed()) {
+            models.modified.dispose();
+          }
+        });
+      } catch {
+        // Abaikan jika widget sudah di-dispose terlebih dahulu oleh Monaco
+      }
+    };
+  }, [mode, filePath]);
 
   // Sinkronkan squiggly markers celah keamanan pada baris yang ditemukan
   useEffect(() => {
@@ -52,7 +87,7 @@ export function MonacoCodePane({
     if (!monaco || !editor || mode !== "editor") return;
 
     const model = editor.getModel();
-    if (!model) return;
+    if (!model || model.isDisposed()) return;
 
     const lineCount = model.getLineCount();
     const markers: monacoEditor.editor.IMarkerData[] = findings
@@ -83,19 +118,19 @@ export function MonacoCodePane({
       });
 
     monaco.editor.setModelMarkers(model, "gateguard", markers);
-  }, [filePath, findings, value, mode]);
+  }, [filePath, findings, value, mode, editorMountTick]);
 
   // Lompat ke baris temuan saat user mengklik temuan
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor || mode !== "editor" || !focusLine) return;
     const model = editor.getModel();
-    if (!model) return;
+    if (!model || model.isDisposed()) return;
     const safeLine = Math.min(Math.max(1, focusLine), model.getLineCount());
     editor.revealLineInCenter(safeLine);
     editor.setPosition({ lineNumber: safeLine, column: 1 });
     editor.focus();
-  }, [focusLine, filePath, mode]);
+  }, [focusLine, focusNonce, filePath, mode, editorMountTick]);
 
   if (mode === "diff") {
     return (
@@ -108,6 +143,9 @@ export function MonacoCodePane({
         modified={diffModified ?? value}
         keepCurrentOriginalModel
         keepCurrentModifiedModel
+        onMount={(diffEditor) => {
+          diffEditorRef.current = diffEditor;
+        }}
         options={{
           readOnly: true,
           renderSideBySide: true,
@@ -124,7 +162,8 @@ export function MonacoCodePane({
 
   return (
     <Editor
-saveViewState={false}       height="100%"
+      saveViewState={false}
+      height="100%"
       path={filePath}
       language={language}
       theme={monacoTheme}
@@ -133,6 +172,7 @@ saveViewState={false}       height="100%"
       onMount={(editor, monaco) => {
         editorRef.current = editor;
         monacoRef.current = monaco;
+        setEditorMountTick((n) => n + 1);
       }}
       options={{
         minimap: { enabled: false },

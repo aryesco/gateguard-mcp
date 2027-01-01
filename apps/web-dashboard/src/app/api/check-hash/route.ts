@@ -55,11 +55,11 @@ export async function POST(request: Request) {
   try {
     const expected =
       parsed.data.expectedSha256 && parsed.data.expectedSha256.length > 0
-        ? parsed.data.expectedSha256
+        ? parsed.data.expectedSha256.toLowerCase()
         : undefined;
 
     const result = await checkFileHash({
-      sha256: parsed.data.sha256,
+      sha256: parsed.data.sha256.toLowerCase(),
       expectedSha256: expected,
     });
 

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -34,8 +35,9 @@ const SEVERITY_WEIGHT: Record<Severity, number> = {
 
 const VALID_SEVERITIES = new Set<string>(["critical", "high", "medium", "low", "info"]);
 const VALID_FORMATS = new Set<string>(["text", "json", "sarif", "markdown"]);
+const PROTECTED_OUTPUT_SEGMENTS = new Set([".git", ".gateguard-backups"]);
 
-const HELP_TEXT = `GateGuard CLI — Pre-Release Security Auditor & AI Auto-Patcher
+const HELP_TEXT = `GateGuard CLI \u2014 Pre-Release Security Auditor & AI Auto-Patcher
 
 Usage:
   gateguard scan [path] [options]
@@ -57,7 +59,7 @@ Scan Options:
 
 Fix Options:
   --apply               Terapkan patch ke disk (default: dry-run preview)
-  --max-fixes <n>       Batas jumlah temuan yang dipatch (default: 5)
+  --max-fixes <n>       Batas jumlah temuan yang dipatch (default: 5, maks: 25)
   --severity <sev>      Minimal severity untuk dipatch (default: high)
 
 AI BYOK Options (menggunakan env var agar API key aman dari shell history):
@@ -134,6 +136,61 @@ function resolveAiConfigFromFlags(
   };
 }
 
+async function assertExistingDirectory(targetDir: string, displayInput: string): Promise<void> {
+  let stat;
+  try {
+    stat = await fs.stat(targetDir);
+  } catch {
+    throw new Error(`Direktori target tidak ditemukan atau tidak dapat diakses: "${displayInput}".`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`Target "${displayInput}" bukan direktori yang valid.`);
+  }
+}
+
+async function writeOutputFileSafe(rawOutputPath: string, content: string): Promise<string> {
+  if (!rawOutputPath.trim() || rawOutputPath.includes("\0")) {
+    throw new Error("Path --output tidak valid.");
+  }
+
+  const outPath = path.resolve(rawOutputPath);
+  const segments = outPath.split(/[\\/]+/).filter(Boolean);
+  if (segments.some((seg) => PROTECTED_OUTPUT_SEGMENTS.has(seg.toLowerCase()))) {
+    throw new Error(
+      `Akses ditolak: penulisan output ke direktori internal ("${rawOutputPath}") tidak diizinkan.`
+    );
+  }
+
+  try {
+    const existing = await fs.lstat(outPath);
+    if (existing.isSymbolicLink() || existing.isDirectory()) {
+      throw new Error(
+        `Akses ditolak: path --output "${rawOutputPath}" adalah symbolic link atau direktori.`
+      );
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  await fs.mkdir(path.dirname(outPath), { recursive: true });
+  const tmpPath = path.join(
+    path.dirname(outPath),
+    `.gateguard-out-tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`
+  );
+  try {
+    await fs.writeFile(tmpPath, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
+    await fs.rename(tmpPath, outPath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+
+  return outPath;
+}
+
 export function meetsSeverityThreshold(
   severity: Severity,
   threshold: Severity
@@ -194,16 +251,15 @@ export async function runCli(
     return 0;
   }
 
-  const lang = parsed.values.lang === "en" ? "en" : "id";
-  const targetDir = parsed.positionals[0]
-    ? path.resolve(parsed.positionals[0])
-    : process.cwd();
+  const lang = parsed.values.lang?.toLowerCase() === "en" ? "en" : "id";
+  const rawPositional = parsed.positionals[0];
+  const targetDir = rawPositional ? path.resolve(rawPositional) : process.cwd();
 
   let activeApiKey: string | undefined;
 
   try {
     if (command === "scan") {
-      const format = parsed.values.format ?? "text";
+      const format = (parsed.values.format ?? "text").toLowerCase();
       if (!VALID_FORMATS.has(format)) {
         io.stderr(`Format "${format}" tidak didukung. Pilih: text, json, sarif, markdown.\n`);
         return 2;
@@ -216,10 +272,16 @@ export async function runCli(
       }
 
       const needsAi = Boolean(parsed.values["ai-triage"] || parsed.values.semantic);
-      const aiConfig = resolveAiConfigFromFlags(parsed.values, env, needsAi, io.fetchFn);
+      const wantsAi = needsAi || Boolean(parsed.values.provider?.trim());
+      const aiConfig = wantsAi
+        ? resolveAiConfigFromFlags(parsed.values, env, needsAi, io.fetchFn)
+        : null;
       activeApiKey = aiConfig?.apiKey;
 
       const onlyUrl = Boolean(parsed.values.url && parsed.positionals.length === 0);
+      if (!onlyUrl) {
+        await assertExistingDirectory(targetDir, rawPositional ?? targetDir);
+      }
       const workspace = onlyUrl ? undefined : new LocalFsWorkspace(targetDir);
 
       const result = await runAutonomousAudit(aiConfig, {
@@ -245,9 +307,7 @@ export async function runCli(
       }
 
       if (parsed.values.output) {
-        const outPath = path.resolve(parsed.values.output);
-        await fs.mkdir(path.dirname(outPath), { recursive: true });
-        await fs.writeFile(outPath, rendered, "utf8");
+        const outPath = await writeOutputFileSafe(parsed.values.output, rendered);
         io.stdout(`Laporan (${format}) disimpan ke: ${outPath}\n`);
       } else {
         io.stdout(rendered);
@@ -276,7 +336,16 @@ export async function runCli(
       return 2;
     }
     const minSev = minSevRaw as Severity;
-    const maxFixes = Math.max(1, Math.min(25, Number(parsed.values["max-fixes"] ?? 5) || 5));
+
+    const rawMaxFixes = parsed.values["max-fixes"] ?? "5";
+    const parsedMaxFixes = Number(rawMaxFixes);
+    if (!Number.isInteger(parsedMaxFixes) || parsedMaxFixes < 1 || parsedMaxFixes > 25) {
+      io.stderr(`Nilai --max-fixes "${rawMaxFixes}" tidak valid (harus bilangan bulat 1-25).\n`);
+      return 2;
+    }
+    const maxFixes = parsedMaxFixes;
+
+    await assertExistingDirectory(targetDir, rawPositional ?? targetDir);
 
     const aiConfig = resolveAiConfigFromFlags(parsed.values, env, true, io.fetchFn);
     if (!aiConfig) {
@@ -317,30 +386,43 @@ export async function runCli(
 
     let failedCount = 0;
     for (const finding of candidates) {
-      const patchRes = await generateSecurityPatchWithAi(aiConfig, workspace, finding, {
-        apply: applyMode,
-        verifyRescan: applyMode,
-        maxAttempts: 2,
-        language: lang,
-      });
+      try {
+        const patchRes = await generateSecurityPatchWithAi(aiConfig, workspace, finding, {
+          apply: applyMode,
+          verifyRescan: applyMode,
+          maxAttempts: 2,
+          language: lang,
+        });
 
-      io.stdout(
-        `=== [${patchRes.status.toUpperCase()}] ${finding.ruleId} (${patchRes.filePath}) ===\n`
-      );
-      io.stdout(`Alasan: ${patchRes.explanation}\n`);
-      if (patchRes.patchResult.unifiedDiff) {
-        io.stdout(`${patchRes.patchResult.unifiedDiff}\n`);
-      }
-      if (patchRes.status === "applied" && patchRes.verifiedClean !== undefined) {
         io.stdout(
-          `Verifikasi re-scan: ${patchRes.verifiedClean ? "CLEAN" : "MASIH ADA TEMUAN"}\n`
+          `=== [${patchRes.status.toUpperCase()}] ${finding.ruleId} (${patchRes.filePath}) ===\n`
+        );
+        io.stdout(`Alasan: ${patchRes.explanation}\n`);
+        if (patchRes.patchResult.unifiedDiff) {
+          io.stdout(`${patchRes.patchResult.unifiedDiff}\n`);
+        }
+        if (patchRes.status === "applied" && patchRes.verifiedClean !== undefined) {
+          io.stdout(
+            `Verifikasi re-scan: ${patchRes.verifiedClean ? "CLEAN" : "MASIH ADA TEMUAN"}\n`
+          );
+          if (!patchRes.verifiedClean) {
+            failedCount += 1;
+          }
+        }
+        if (patchRes.status === "rejected") {
+          failedCount += 1;
+          io.stderr(`Patch ditolak: ${patchRes.patchResult.reason ?? "alasan tidak diketahui"}\n`);
+        }
+        io.stdout("\n");
+      } catch (patchErr) {
+        failedCount += 1;
+        io.stderr(
+          `Gagal memproses patch untuk ${finding.ruleId} (${finding.location?.file ?? "-"}): ${sanitizeProviderError(
+            patchErr instanceof Error ? patchErr.message : String(patchErr),
+            activeApiKey
+          )}\n\n`
         );
       }
-      if (patchRes.status === "rejected") {
-        failedCount += 1;
-        io.stderr(`Patch ditolak: ${patchRes.patchResult.reason ?? "alasan tidak diketahui"}\n`);
-      }
-      io.stdout("\n");
     }
 
     if (!applyMode) {

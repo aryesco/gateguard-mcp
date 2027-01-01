@@ -2,7 +2,8 @@ import { completeChat } from "@gateguard/agent";
 import { apiJson, readJsonBodySafe } from "@/lib/apiUtils";
 import {
   AiConfigInputSchema,
-  buildValidatedAiConfig,
+  AiConfigValidationError,
+  buildValidatedAiConfigAsync,
   sanitizeSecretError,
 } from "@/lib/aiApiUtils";
 import { checkRateLimit, getClientIp, RATE_LIMIT_MAX_REQUESTS } from "@/lib/rateLimit";
@@ -33,7 +34,7 @@ export async function POST(request: Request) {
   const userApiKey = parsed.data.apiKey;
 
   try {
-    const config = buildValidatedAiConfig(parsed.data);
+    const config = await buildValidatedAiConfigAsync(parsed.data);
     const startedAt = Date.now();
     const res = await completeChat(
       { ...config, maxTokens: 256, timeoutMs: 30_000 },
@@ -59,12 +60,13 @@ export async function POST(request: Request) {
       }
     );
   } catch (err) {
+    const status = err instanceof AiConfigValidationError ? 400 : 502;
     return apiJson(
       {
         ok: false,
         error: sanitizeSecretError(err, "Gagal terhubung ke API AI.", [userApiKey]),
       },
-      { status: 400 }
+      { status }
     );
   }
 }

@@ -62,7 +62,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const { providerMeta, isConfigured, openModal } = useAiSettings();
 
   const isActive = (href: string) =>
-    href === "/" ? pathname === "/" : pathname.startsWith(href);
+    href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`);
 
   const isWorkspaceRoute = pathname.startsWith("/workspace");
 
@@ -112,6 +112,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               type="button"
               onClick={openModal}
               title="Konfigurasi AI Brain (BYOK)"
+              aria-label={isConfigured ? `AI Settings (${providerMeta.shortLabel})` : "Configure AI Brain Settings"}
               className="inline-flex items-center justify-center gap-1.5 px-2.5 md:px-3 py-1.5 rounded-[6px] bg-surface-container border border-outline-variant text-on-surface text-[12px] font-medium hover:bg-surface-container-high hover:border-outline whitespace-nowrap transition-colors duration-120 cursor-pointer"
             >
               <span

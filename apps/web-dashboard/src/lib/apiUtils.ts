@@ -107,12 +107,16 @@ export async function readJsonBodySafe(
 
 export function sanitizePublicErrorMessage(err: unknown, fallback: string): string {
   let msg = err instanceof Error ? err.message : fallback;
-  const secrets = [process.env.VIRUSTOTAL_API_KEY, process.env.ABUSECH_AUTH_KEY].filter(
-    (v): v is string => typeof v === "string" && v.trim().length >= 8
-  );
+  const secrets = [process.env.VIRUSTOTAL_API_KEY, process.env.ABUSECH_AUTH_KEY]
+    .map((v) => (typeof v === "string" ? v.trim() : ""))
+    .filter((v) => v.length >= 8);
 
   for (const secret of secrets) {
     msg = msg.split(secret).join("[REDACTED]");
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret) {
+      msg = msg.split(encoded).join("[REDACTED]");
+    }
   }
 
   msg = msg.replace(/\r?\n+/g, " ").trim();

@@ -78,6 +78,23 @@ const DEFAULT_MAX_SURFACE_HTML_BYTES = 128 * 1024;
 
 const urlAuditCache = new Map<string, { expiresAt: number; result: UrlAuditResult }>();
 
+function hasRestrictiveFrameAncestors(csp: string): boolean {
+  const directives = csp.split(";");
+  for (const rawDir of directives) {
+    const trimmed = rawDir.trim();
+    if (!/^frame-ancestors\b/i.test(trimmed)) continue;
+    const sources = trimmed
+      .slice("frame-ancestors".length)
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (sources.length === 0) return false;
+    const allowsAll = sources.some((src) => src === "*" || src.toLowerCase() === "http:" || src.toLowerCase() === "https:");
+    return !allowsAll;
+  }
+  return false;
+}
+
 const REQUIRED_HEADERS: Array<{
   header: string;
   ruleId: string;
@@ -125,7 +142,7 @@ const REQUIRED_HEADERS: Array<{
         return { valid: true };
       }
       const csp = headers.get("content-security-policy") ?? "";
-      if (/\bframe-ancestors\b/i.test(csp)) {
+      if (hasRestrictiveFrameAncestors(csp)) {
         return {
           valid: true,
           displayValue: val ?? "(protected via CSP frame-ancestors)",
@@ -142,7 +159,14 @@ const REQUIRED_HEADERS: Array<{
     description: "Browser dapat mencoba menebak tipe MIME konten sehingga membuka celah MIME-sniffing.",
     remediation: "Tambahkan header X-Content-Type-Options: nosniff.",
     cweId: "CWE-16",
-    validate: (val) => ({ valid: Boolean(val && val.toLowerCase().includes("nosniff")) }),
+    validate: (val) => ({
+      valid: Boolean(
+        val &&
+          val
+            .split(",")
+            .some((token) => token.trim().toLowerCase() === "nosniff")
+      ),
+    }),
   },
   {
     header: "referrer-policy",
@@ -311,8 +335,14 @@ export function isPrivateIp(ip: string): boolean {
       return true;
     }
 
-    // Teredo 2001:0000::/32 & Documentation 2001:db8::/32
-    if (g0 === 0x2001 && (g1 === 0x0000 || g1 === 0x0db8)) {
+    // Teredo 2001:0000::/32, Benchmarking 2001:0002::/48, ORCHID 2001:0010::/28, Documentation 2001:db8::/32
+    if (
+      g0 === 0x2001 &&
+      (g1 === 0x0000 ||
+        (g1 === 0x0002 && g2 === 0x0000) ||
+        (g1 & 0xfff0) === 0x0010 ||
+        g1 === 0x0db8)
+    ) {
       return true;
     }
 
@@ -365,6 +395,7 @@ export async function assertSafePublicUrl(
   if (
     !host ||
     host === "localhost" ||
+    host === "metadata" ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
@@ -448,7 +479,7 @@ async function fetchWithSafeRedirects(
   maxRedirects: number,
   fetchFn: FetchLike,
   lookupFn: DnsLookupLike
-): Promise<{ response: Response; finalUrl: string }> {
+): Promise<{ response: Response; finalUrl: string; cleanupTimer: () => void }> {
   let currentUrl = validatedStartUrl.toString();
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
@@ -465,24 +496,36 @@ async function fetchWithSafeRedirects(
           "user-agent": "GateGuard-MCP/1.0 (Passive Security Auditor)",
         },
       });
-    } finally {
+    } catch (err) {
       clearTimeout(timer);
+      throw err;
     }
 
     const isRedirect = [301, 302, 303, 307, 308].includes(response.status);
     const locationHeader = response.headers.get("location");
 
     if (isRedirect && locationHeader) {
+      clearTimeout(timer);
       await cancelBodySafely(response);
       if (hop === maxRedirects) {
         throw new Error(`Terlalu banyak redirect (maksimal ${maxRedirects}).`);
       }
-      const nextUrl = new URL(locationHeader, currentUrl).toString();
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(locationHeader, currentUrl).toString();
+      } catch {
+        throw new Error("Header Location redirect tidak valid.");
+      }
       currentUrl = (await assertSafePublicUrl(nextUrl, lookupFn)).toString();
       continue;
     }
 
-    return { response, finalUrl: currentUrl };
+    // Pertahankan timer tetap aktif selama pemanggil membaca body respons agar kebal slow-loris
+    return {
+      response,
+      finalUrl: currentUrl,
+      cleanupTimer: () => clearTimeout(timer),
+    };
   }
 
   throw new Error(`Terlalu banyak redirect (maksimal ${maxRedirects}).`);
@@ -503,7 +546,9 @@ async function probeSensitiveFiles(
       path: "/.env",
       ruleId: "EXPOSURE_DOT_ENV",
       title: "File sensitif /.env dapat diakses publik",
-      matcher: (body) => /^[A-Z0-9_]{2,}\s*=\s*\S+/m.test(body),
+      matcher: (body) =>
+        !/^\s*<(?:!doctype|html|head|body|script)\b/i.test(body) &&
+        /^[A-Z0-9_]{2,}\s*=\s*\S+/m.test(body),
     },
     {
       path: "/.git/config",
@@ -627,7 +672,8 @@ function parseCookiesMetadata(headers: Headers): CookieAuditSummary[] {
 
 async function readHtmlBodyBounded(
   response: Response,
-  maxBytes: number
+  maxBytes: number,
+  timeoutMs: number
 ): Promise<{ html: string; bytes: number; truncated: boolean }> {
   const contentType = response.headers.get("content-type") ?? "";
   if (!/\b(?:text\/html|application\/xhtml\+xml)\b/i.test(contentType)) {
@@ -643,9 +689,15 @@ async function readHtmlBodyBounded(
   const chunks: Uint8Array[] = [];
   let total = 0;
   let truncated = false;
+  let timedOut = false;
+
+  const readTimer = setTimeout(() => {
+    timedOut = true;
+    void reader.cancel().catch(() => {});
+  }, timeoutMs);
 
   try {
-    while (true) {
+    while (!timedOut) {
       const { done, value } = await reader.read();
       if (done) break;
       if (!value || value.byteLength === 0) continue;
@@ -663,9 +715,13 @@ async function readHtmlBodyBounded(
       chunks.push(value);
       total += value.byteLength;
     }
+    if (timedOut) {
+      truncated = true;
+    }
   } catch {
     // Abaikan error stream parsial agar audit utama tetap selesai
   } finally {
+    clearTimeout(readTimer);
     await reader.cancel().catch(() => {});
     try {
       reader.releaseLock();
@@ -805,7 +861,7 @@ export async function auditUrlSecurity(
   const lookupFn = options.lookupFn ?? ((hostname) => dns.lookup(hostname, { all: true }));
 
   const validatedInput = await assertSafePublicUrl(rawUrl, lookupFn);
-  const cacheKey = `${validatedInput.toString()}|sensitive:${checkSensitiveFiles}|surface:${extractSurface}`;
+  const cacheKey = `${validatedInput.toString()}|sensitive:${checkSensitiveFiles}|surface:${extractSurface}|bytes:${maxSurfaceBytes}`;
 
   if (!options.bypassCache) {
     const hit = urlAuditCache.get(cacheKey);
@@ -817,7 +873,7 @@ export async function auditUrlSecurity(
     }
   }
 
-  const { response, finalUrl } = await fetchWithSafeRedirects(
+  const { response, finalUrl, cleanupTimer } = await fetchWithSafeRedirects(
     validatedInput,
     timeoutMs,
     maxRedirects,
@@ -828,18 +884,23 @@ export async function auditUrlSecurity(
   const finalParsed = new URL(finalUrl);
   let surface: UrlSurfaceSummary | undefined;
 
-  if (extractSurface) {
-    const sampled = await readHtmlBodyBounded(response, maxSurfaceBytes);
-    surface = extractUrlSurface(
-      response.headers,
-      finalParsed,
-      sampled.html,
-      sampled.bytes,
-      sampled.truncated
-    );
-  } else {
-    await cancelBodySafely(response);
+  try {
+    if (extractSurface) {
+      const sampled = await readHtmlBodyBounded(response, maxSurfaceBytes, timeoutMs);
+      surface = extractUrlSurface(
+        response.headers,
+        finalParsed,
+        sampled.html,
+        sampled.bytes,
+        sampled.truncated
+      );
+    } else {
+      await cancelBodySafely(response);
+    }
+  } finally {
+    cleanupTimer();
   }
+
   const findings: Finding[] = [];
   const headersAudit: HeaderAuditItem[] = [];
 

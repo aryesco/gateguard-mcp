@@ -5,6 +5,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -84,8 +85,10 @@ export function DashboardStateProvider({ children }: { children: ReactNode }) {
     []
   );
 
+  const contextValue = useMemo(() => ({ store, setEntry }), [store, setEntry]);
+
   return (
-    <DashboardStateContext.Provider value={{ store, setEntry }}>
+    <DashboardStateContext.Provider value={contextValue}>
       {children}
     </DashboardStateContext.Provider>
   );

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -100,6 +101,25 @@ function assertNotProtectedOutputPath(resolvedRoot: string, absTarget: string): 
   }
 }
 
+async function assertNoSymlinkSegments(resolvedRoot: string, absTarget: string): Promise<void> {
+  const rel = path.relative(resolvedRoot, absTarget);
+  const segments = rel.split(path.sep).filter(Boolean);
+  let current = resolvedRoot;
+  for (const seg of segments) {
+    current = path.join(current, seg);
+    try {
+      const stat = await fs.lstat(current);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Akses ditolak: path "${rel}" melewati symbolic link yang tidak diizinkan.`);
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") break;
+      throw err;
+    }
+  }
+}
+
 function sanitizeSingleLine(value: string): string {
   return value.replace(/\r?\n/g, " ").trim();
 }
@@ -147,7 +167,7 @@ export function formatReportMarkdown(report: SecurityReport): string {
     targetLines.push(`- **Proyek:** ${formatInlineCode(report.target.projectName)}`);
   }
   if (report.target.url) {
-    targetLines.push(`- **URL:** ${sanitizeSingleLine(report.target.url)}`);
+    targetLines.push(`- **URL:** ${formatInlineCode(report.target.url)}`);
   }
   if (report.target.fileHashSha256) {
     targetLines.push(`- **SHA-256:** ${formatInlineCode(report.target.fileHashSha256)}`);
@@ -210,8 +230,9 @@ export async function saveSecurityReport(
   let baselineScore: number | undefined;
   if (input.baselineReportPath) {
     const absBaseline = assertWithinWorkspace(resolvedRoot, input.baselineReportPath);
-    const stat = await fs.stat(absBaseline);
-    if (!stat.isFile()) {
+    await assertNoSymlinkSegments(resolvedRoot, absBaseline);
+    const stat = await fs.lstat(absBaseline);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
       throw new Error(`File baseline "${input.baselineReportPath}" bukan file reguler.`);
     }
     if (stat.size > MAX_BASELINE_BYTES) {
@@ -233,14 +254,27 @@ export async function saveSecurityReport(
   const targetRel = input.outputPath ?? defaultFile;
   const absOutput = assertWithinWorkspace(resolvedRoot, targetRel);
   assertNotProtectedOutputPath(resolvedRoot, absOutput);
+  await assertNoSymlinkSegments(resolvedRoot, absOutput);
 
   await fs.mkdir(path.dirname(absOutput), { recursive: true });
+  await assertNoSymlinkSegments(resolvedRoot, absOutput);
+
   const fileContent =
     outputFormat === "markdown"
       ? formatReportMarkdown(report)
       : `${JSON.stringify(report, null, 2)}\n`;
 
-  await fs.writeFile(absOutput, fileContent, "utf8");
+  const tmpOutput = path.join(
+    path.dirname(absOutput),
+    `.gateguard-report-tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`
+  );
+  try {
+    await fs.writeFile(tmpOutput, fileContent, { encoding: "utf8", flag: "wx", mode: 0o644 });
+    await fs.rename(tmpOutput, absOutput);
+  } catch (err) {
+    await fs.unlink(tmpOutput).catch(() => {});
+    throw err;
+  }
 
   return {
     report,
